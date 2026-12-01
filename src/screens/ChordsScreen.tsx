@@ -1324,6 +1324,7 @@ export default function ChordsScreen() {
 
   function handleChordEngineFailure() {
     wvReadyRef.current = false;
+    wvRef.current = null;
     stopLive();
     stopPitchDetection();
     setChordEngineMounted(false);
@@ -2229,7 +2230,7 @@ export default function ChordsScreen() {
   useEffect(() => {
     if (!liveActive && !pitchActive) return;
     const subscription = AppState.addEventListener('change', state => {
-      if (state === 'active') return;
+      if (state !== 'background') return;
       stopLive();
       stopPitchDetection();
     });
