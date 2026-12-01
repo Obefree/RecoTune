@@ -1,6 +1,6 @@
 ﻿import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
 import {
-  View, Text, StyleSheet, TouchableOpacity, ScrollView,
+  View, Text, StyleSheet, TouchableOpacity, ScrollView, AppState,
   ActivityIndicator, Alert, TextInput, Platform, Modal, FlatList, SectionList,
   useWindowDimensions, Pressable, BackHandler,
 } from 'react-native';
@@ -212,7 +212,7 @@ const SIMPLICITY={'':0.32,'m':0.32,'7':0.06,'maj7':-0.55,'m7':-0.45,'dim':0.06,'
 const MAJOR_P=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88];
 const MINOR_P=[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
 
-let ctx,analyser,src,running=false;
+let ctx,analyser,src,stream,frame=0,runToken=0,running=false;
 let practiceVoiceMode=false;
 
 /* ── настройки (см. docs/features/2026-05-19-chords-engine-*.md) ── */
@@ -360,25 +360,30 @@ function emitSegment(chord,durationMs){
 }
 async function start(isVoicePractice){
   if(running)return;running=true;
+  const token=++runToken;
   practiceVoiceMode=!!isVoicePractice;
   winBuf=[];energyHist=[];onsetCooldown=0;
   candidate='?';stableCount=0;prevSegChord='?';segStart=Date.now();
   lastDisplayChord='?';displayHoldLeft=0;
   try{
     const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    if(token!==runToken){st.getTracks().forEach(track=>track.stop());return;}
+    stream=st;
     ctx=new AudioContext();
     if(ctx.state==='suspended') await ctx.resume();
+    if(token!==runToken)return;
     analyser=ctx.createAnalyser();
     analyser.fftSize=8192;analyser.smoothingTimeConstant=0.4; // less pre-smoothing — let onset detection work
     src=ctx.createMediaStreamSource(st);src.connect(analyser);
     const fft=new Float32Array(analyser.frequencyBinCount);
     const bHz=ctx.sampleRate/analyser.fftSize;
+    let lastUpdate=0;
     function loop(){
-      if(!running)return;
+      if(!running||token!==runToken)return;
       analyser.getFloatFrequencyData(fft);
       // Skip silence
       const peak=Math.max(...fft.slice(0,400));
-      if(peak<SILENCE_PEAK_DB){requestAnimationFrame(loop);return;}
+      if(peak<SILENCE_PEAK_DB){frame=requestAnimationFrame(loop);return;}
 
       const c=chroma(fft,ctx.sampleRate,analyser.fftSize);
 
@@ -417,7 +422,11 @@ async function start(isVoicePractice){
       const notes=chordName!=='?'?chordTonesFromName(chordName):[];
       const pitchHz=practiceVoiceMode?pitchHPSVoice(fft,bHz,4):pitchHPS(fft,bHz,4);
 
-      post({type:'update',chord:chordName,confidence:chord.conf,key,notes,pitchHz});
+      const updateTime=performance.now();
+      if(updateTime-lastUpdate>=65){
+        lastUpdate=updateTime;
+        post({type:'update',chord:chordName,confidence:chord.conf,key,notes,pitchHz});
+      }
 
       const segOk=chordOk;
       // ── Stability gate ──
@@ -432,26 +441,34 @@ async function start(isVoicePractice){
       } else {
         if(!segOk||chord.name!==candidate){candidate=segOk?chord.name:'?';stableCount=0;}
       }
-      requestAnimationFrame(loop);
+      frame=requestAnimationFrame(loop);
     }
     loop();
     post({type:'ready'});
   }catch(e){
+    if(token!==runToken)return;
+    stop();
     post({type:'error',msg:e.message});
   }
 }
 function stop(){
+  runToken++;
+  cancelAnimationFrame(frame);
+  if(running)emitSegment(prevSegChord,Date.now()-segStart);
   running=false;
   practiceVoiceMode=false;
-  // Emit final segment
-  emitSegment(prevSegChord,Date.now()-segStart);
-  try{if(src)src.disconnect();if(ctx)ctx.close();}catch{}
+  stream?.getTracks().forEach(track=>track.stop());
+  src?.disconnect();
+  ctx?.close().catch(()=>{});
+  ctx=analyser=src=stream=null;
   winBuf=[];
 }
 document.addEventListener('message',e=>{try{const m=JSON.parse(e.data);if(m.cmd==='start')start(false);else if(m.cmd==='startPracticeVoice')start(true);else if(m.cmd==='stop')stop();}catch{}});
 window.addEventListener('message',e=>{try{const m=JSON.parse(e.data);if(m.cmd==='start')start(false);else if(m.cmd==='startPracticeVoice')start(true);else if(m.cmd==='stop')stop();}catch{}});
+window.addEventListener('pagehide',stop);
 </script></body></html>`;
 
+const CHORD_ENGINE_SOURCE = { html: ENGINE_HTML, baseUrl: 'https://localhost' };
 const RECORDINGS_DIR = (FileSystem.documentDirectory ?? '') + 'recordings/';
 
 /* ─── Chord diagram (multi-instrument fingerings in ../data/chordShapes) ─── */
@@ -1118,6 +1135,7 @@ export default function ChordsScreen() {
   }, [mode, immersiveLyrics, setTabBarHidden]);
 
   const [liveError, setLiveError] = useState<string | null>(null);
+  const [chordEngineMounted, setChordEngineMounted] = useState(false);
   const wvReadyRef = useRef(false);
   const pendingStartRef = useRef(false);
   const pendingPracticeVoiceRef = useRef(false);
@@ -1148,7 +1166,11 @@ export default function ChordsScreen() {
   const [metadataSyncProgress, setMetadataSyncProgress] = useState<MetadataSyncProgress | null>(null);
   const allSongsRef = useRef<SongEntry[]>([]);
 
-  const wvRef    = useRef<WebView>(null);
+  const wvRef = useRef<WebView | null>(null);
+  const connectChordEngine = useCallback((view: WebView | null) => {
+    wvRef.current = view;
+    if (!view) wvReadyRef.current = false;
+  }, []);
   const recRef   = useRef<Audio.Recording | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const scrollRef = useRef<ScrollView>(null);
@@ -1160,6 +1182,7 @@ export default function ChordsScreen() {
       stopLive();
       stopRec();
       stopPracticeRec();
+      setChordEngineMounted(false);
       setPitchActive(false);
       setVoiceHistory([]);
       setVoicePitchFrames([]);
@@ -1299,8 +1322,18 @@ export default function ChordsScreen() {
     } catch {}
   }
 
+  function handleChordEngineFailure() {
+    wvReadyRef.current = false;
+    wvRef.current = null;
+    stopLive();
+    stopPitchDetection();
+    setChordEngineMounted(false);
+    setLiveError('Микрофон отключился. Нажмите «Мик» для повторного запуска.');
+  }
+
   function handleWVLoad() {
     wvReadyRef.current = true;
+    setChordEngineMounted(true);
     if (pendingPracticeVoiceRef.current) {
       pendingPracticeVoiceRef.current = false;
       sendCmd('startPracticeVoice');
@@ -1898,6 +1931,8 @@ export default function ChordsScreen() {
         }
       }
       setPracticeFetchHint(result.hint);
+    } catch (error) {
+      setPracticeFetchHint(chordFetchErrorHint(error));
     } finally {
       setChordFetchLoading(false);
       setChordFetchProgress(null);
@@ -2166,6 +2201,7 @@ export default function ChordsScreen() {
 
   function startPitchDetection() {
     setPitchActive(true);
+    setLiveError(null);
     setVoiceNote('—'); setVoiceFreq(0); setVoiceCents(0);
     setVoiceHistory([]);
     setVoicePitchFrames([]);
@@ -2191,12 +2227,23 @@ export default function ChordsScreen() {
     sendCmd('stop');
   }
 
+  useEffect(() => {
+    if (!liveActive && !pitchActive) return;
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'background') return;
+      stopLive();
+      stopPitchDetection();
+    });
+    return () => subscription.remove();
+  }, [liveActive, pitchActive]);
+
   /* ── Switch mode helper ── */
   function switchMode(m: Mode) {
     if (liveActive) stopLive();
     if (pitchActive) stopPitchDetection();
     setMode(m);
     if (m === 'live') {
+      setLiveError(null);
       setChord('—'); setKey(''); setNotes([]);
       setVoiceNote('—'); setVoiceFreq(0); setVoiceCents(0);
       pendingPracticeVoiceRef.current = false;
@@ -2712,6 +2759,13 @@ export default function ChordsScreen() {
         </View>
       ) : null}
 
+      {liveError && (mode === 'live' || (mode === 'practice' && !showLibrary)) && (
+        <View style={[styles.liveErrorCard, { marginHorizontal: 10, marginBottom: 6 }]}>
+          <Ionicons name="alert-circle" size={18} color="#ff5252" />
+          <Text style={styles.liveErrorText}>{liveError}</Text>
+        </View>
+      )}
+
       {/* ── LIVE MODE ── */}
       {mode === 'live' && (
         <View style={styles.liveRootColumn}>
@@ -2742,13 +2796,6 @@ export default function ChordsScreen() {
               )}
             </View>
           </View>
-
-          {liveError && (
-            <View style={[styles.liveErrorCard, { marginHorizontal: 10, marginBottom: 6 }]}>
-              <Ionicons name="alert-circle" size={18} color="#ff5252" />
-              <Text style={styles.liveErrorText}>{liveError}</Text>
-            </View>
-          )}
 
           <View style={[styles.liveSegOuter, { minHeight: liveChordTimelineMinH }]}>
             <View style={styles.liveSeqHeader}>
@@ -4419,18 +4466,20 @@ export default function ChordsScreen() {
       </Modal>
 
       {/* Hidden engine WebView — baseUrl required for getUserMedia on Android */}
-      <WebView
-        ref={wvRef}
-        source={{ html: ENGINE_HTML, baseUrl: 'https://localhost' }}
+      {(chordEngineMounted || liveActive || pitchActive) && <WebView
+        ref={connectChordEngine}
+        source={CHORD_ENGINE_SOURCE}
         style={styles.hiddenWV}
         pointerEvents="none"
         onMessage={handleWVMessage}
-        onLoadEnd={handleWVLoad}
+        onLoad={handleWVLoad}
+        onError={handleChordEngineFailure}
+        onRenderProcessGone={handleChordEngineFailure}
         mediaPlaybackRequiresUserAction={false}
         allowsInlineMediaPlayback
         javaScriptEnabled
         originWhitelist={['*']}
-      />
+      />}
     </View>
     </View>
   );

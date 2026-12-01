@@ -4,7 +4,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { TabBarVisibilityProvider, useTabBarVisibility } from './src/context/TabBarVisibility';
@@ -47,6 +47,26 @@ const TAB_BG = DARK_BG;
 const BORDER = '#1e1e2a';
 const ACTIVE = '#00e676';
 const INACTIVE = '#3a3a4a';
+
+class RecoverableChordsScreen extends React.Component<Record<string, never>, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return <ChordsScreen />;
+    return (
+      <View style={styles.chordsError}>
+        <Text style={styles.chordsErrorText}>Не удалось открыть аккорды.</Text>
+        <Pressable accessibilityRole="button" onPress={() => this.setState({ failed: false })}>
+          <Text style={styles.chordsRetry}>Повторить</Text>
+        </Pressable>
+      </View>
+    );
+  }
+}
 
 function AppInner() {
   const insets = useSafeAreaInsets();
@@ -172,7 +192,7 @@ function AppInner() {
           <Tab.Screen name="Tuner"    component={TunerScreen} />
           <Tab.Screen name="Keys"     component={PianoScreen} options={{ title: t('tabKeys') }} />
           <Tab.Screen name="Studio"   component={StudioScreen} />
-          <Tab.Screen name="Chords"   component={ChordsScreen} />
+          <Tab.Screen name="Chords"   component={RecoverableChordsScreen} />
           <Tab.Screen name="Melody"   component={MelodyScreen} options={{ title: 'Melody' }} />
           <Tab.Screen name="Media"    component={MediaScreen}  options={{ title: 'Media' }} />
           <Tab.Screen name="AILab"    component={AILabScreen}  options={{ title: 'AI Lab' }} />
@@ -193,6 +213,9 @@ const styles = StyleSheet.create({
   root: { flex: 1 },
   navFill: { flex: 1 },
   bootFallback: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: DARK_BG },
+  chordsError: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12, padding: 24 },
+  chordsErrorText: { color: '#e0e0e0', fontSize: 16 },
+  chordsRetry: { color: ACTIVE, fontWeight: '700', padding: 10 },
   analyzerOverlay: {
     position: 'absolute',
     left: 0,

@@ -14,6 +14,7 @@ import {
   chordFetchDevProxyErrorSuffix,
   chordFetchSetupHint,
   getEffectiveChordFetchUrl,
+  isLocalChordFetchProxyUrl,
 } from './chordFetchUrl';
 import { ensureAutoChordProxySettings } from './autoChordProxy';
 import { getProviderSettings } from './providerSettings';
@@ -86,31 +87,23 @@ async function fetchWithTimeout(
 }
 
 function healthUrlFromProxyFetchUrl(proxyUrl: string): string {
-  const trimmed = proxyUrl.trim().replace(/\/+$/, '');
-  if (/\/fetch$/i.test(trimmed)) {
-    return trimmed.replace(/\/fetch$/i, '/health');
-  }
-  try {
-    const u = new URL(trimmed);
-    u.pathname = '/health';
-    return u.href;
-  } catch {
-    return `${trimmed}/health`;
-  }
+  if (!isLocalChordFetchProxyUrl(proxyUrl)) return proxyUrl;
+  const url = new URL(proxyUrl);
+  url.pathname = '/health';
+  return url.href;
 }
 
-/** GET /health — fast check whether dev-proxy (or compatible server) is reachable. */
+/** Dev proxy health is separate. The hosted API serves its health on the fetch route itself. */
 export async function isChordFetchProxyReachable(
   proxyUrl: string,
   timeoutMs = CHORD_FETCH_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
   const url = proxyUrl.trim();
   if (!url.startsWith('http://') && !url.startsWith('https://')) return false;
-  const healthUrl = healthUrlFromProxyFetchUrl(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(healthUrl, { method: 'GET', signal: controller.signal });
+    const res = await fetch(healthUrlFromProxyFetchUrl(url), { method: 'GET', signal: controller.signal });
     return res.ok;
   } catch {
     return false;
