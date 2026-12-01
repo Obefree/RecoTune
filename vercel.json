@@ -3,6 +3,7 @@
   "installCommand": "npm install --prefix tools/chord-fetch --omit=dev",
   "buildCommand": "echo skip",
   "outputDirectory": "public",
+  "rewrites": [{ "source": "/health", "destination": "/api/fetch-chords" }],
   "functions": {
     "api/fetch-chords.mjs": {
       "maxDuration": 30,

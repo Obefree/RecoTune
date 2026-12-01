@@ -6,7 +6,7 @@ import {
   isChordFetchProxyReachable,
   type ChordFetchStage,
 } from './chordFetchProxy';
-import { getEffectiveChordFetchUrl } from './chordFetchUrl';
+import { getEffectiveChordFetchUrl, isLocalChordFetchProxyUrl } from './chordFetchUrl';
 import { PesniRuError } from './pesniRuApi';
 import {
   fetchPesniRuChordSheet,
@@ -46,7 +46,7 @@ export function shortOnDemandError(e: unknown, source: OnDemandChordProviderId):
     return pesniRuErrorMessage(e);
   }
   if (e instanceof ChordFetchError) {
-    return 'Не найдено';
+    return e.message.trim().slice(0, 100) || 'Не найдено';
   }
   return 'Не найдено';
 }
@@ -68,10 +68,10 @@ export function formatAutoChainFailureMessage(attempts: OnDemandChainAttempt[]):
     pesniFailed &&
     (pesniFailed.error === 'Не найдено' || !pesniFailed.error)
   ) {
-    return 'AmDm/UG/GitHub — только с ПК (npm start). На pesni.ru таб не найден.';
+    return 'Сервер аккордов недоступен. На pesni.ru таб не найден.';
   }
-  if (pesniFailed?.error) return pesniFailed.error;
-  return 'Не найдено';
+  const proxyError = attempts.find(a => !a.skipped && a.error && a.error !== 'Не найдено');
+  return proxyError?.error || pesniFailed?.error || 'Не найдено';
 }
 
 function resolveChainOrder(settings: ProviderSettings): OnDemandChordProviderId[] {
@@ -159,7 +159,9 @@ export async function fetchOnDemandChordSheetAuto(
     userExplicit: settings.chordFetchProxyUserSet === true,
   });
 
-  const proxyReachable = proxyUrl ? await isChordFetchProxyReachable(proxyUrl) : false;
+  const proxyReachable = Boolean(proxyUrl) && (
+    !isLocalChordFetchProxyUrl(proxyUrl) || await isChordFetchProxyReachable(proxyUrl)
+  );
 
   const chain = resolveChainOrder(settings);
   const attempts: OnDemandChainAttempt[] = [];
@@ -187,7 +189,7 @@ export async function fetchOnDemandChordSheetAuto(
           : source === 'ultimate_guitar'
             ? await fetchUltimateGuitarChordSheet(artist, title, (stage: ChordFetchStage) => {
                 options?.onProgress?.({ source: 'ultimate_guitar', stage });
-              }, { quiet: true })
+              }, { quiet: false })
             : source === 'github'
               ? await fetchOnDemandChordSheet(
                   'github',
@@ -197,11 +199,11 @@ export async function fetchOnDemandChordSheetAuto(
                   (stage: ChordFetchStage) => {
                     options?.onProgress?.({ source: 'github', stage });
                   },
-                  { quiet: true },
+                  { quiet: false },
                 )
             : await fetchAmdmChordSheet(artist, title, (stage: ChordFetchStage) => {
                 options?.onProgress?.({ source: 'amdm', stage });
-              }, { quiet: true });
+              }, { quiet: false });
 
       return { detail, provider: source, attempts };
     } catch (e) {

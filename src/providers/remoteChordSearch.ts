@@ -67,7 +67,9 @@ export async function probeRemoteChordSearch(
   timeoutMs = 2800,
 ): Promise<RemoteChordSearchProbe> {
   const settings = await getProviderSettings();
-  const fetchUrl = getEffectiveChordFetchUrl(settings.chordFetchProxyUrl);
+  const fetchUrl = getEffectiveChordFetchUrl(settings.chordFetchProxyUrl, {
+    userExplicit: settings.chordFetchProxyUserSet,
+  });
   if (!fetchUrl) {
     return { fetchUrl: '', searchUrl: '', reachable: false };
   }
@@ -87,8 +89,12 @@ export async function searchRemoteChordCatalog(
   const q = query.trim();
   if (q.length < 2) return [];
 
-  const { fetchUrl: url, searchUrl, reachable } = await probeRemoteChordSearch(2800);
-  if (!url || !reachable) return [];
+  const settings = await getProviderSettings();
+  const fetchUrl = getEffectiveChordFetchUrl(settings.chordFetchProxyUrl, {
+    userExplicit: settings.chordFetchProxyUserSet,
+  });
+  if (!fetchUrl) return [];
+  const searchUrl = buildChordSearchProxyUrl(fetchUrl);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CHORD_FETCH_TIMEOUT_MS);

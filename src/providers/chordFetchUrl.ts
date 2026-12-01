@@ -132,18 +132,8 @@ export function getEffectiveChordFetchUrl(
   options?: EffectiveChordFetchOptions,
 ): string {
   const saved = normalizeChordFetchUrl(savedProxyUrl ?? '');
-  const auto = resolveChordFetchUrlDetailed();
-
   if (options?.userExplicit && saved) return saved;
-
-  if (auto.source === 'metro' && auto.url) {
-    if (!saved || isVercelChordFetchUrl(saved)) return auto.url;
-    if (isLocalChordFetchProxyUrl(saved)) return saved;
-    return auto.url;
-  }
-
-  if (saved) return saved;
-  return auto.url;
+  return resolveChordFetchUrlDetailed().url || saved;
 }
 
 function resolveBundledChordFetchUrl(): ResolvedChordFetchUrl {
@@ -204,6 +194,7 @@ export function resolveChordFetchUrlDetailed(): ResolvedChordFetchUrl {
 }
 
 export function readExpoDebuggerHost(): string | null {
+  if (!__DEV__) return null;
   const hostUri = Constants.expoConfig?.hostUri;
   if (hostUri) {
     const h = parseHostFromDebuggerHost(hostUri);
