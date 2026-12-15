@@ -51,7 +51,7 @@ export function useMediaRemoteControls(
   useEffect(() => {
     if (!active || !nowPlaying) return;
     try {
-      publishNowPlaying(nowPlaying);
+      publishNowPlaying(ownerRef.current, nowPlaying);
     } catch {}
-  }, [active, nowPlaying?.title, nowPlaying?.artist, nowPlaying?.durationSec, nowPlaying?.elapsedSec, nowPlaying?.isPlaying]);
+  }, [active, mode, nowPlaying?.title, nowPlaying?.artist, nowPlaying?.durationSec, nowPlaying?.elapsedSec, nowPlaying?.isPlaying]);
 }

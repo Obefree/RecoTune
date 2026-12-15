@@ -1,23 +1,9 @@
 import { useEffect, useRef } from 'react';
-import { Alert, AppState, type AppStateStatus } from 'react-native';
+import { AppState, type AppStateStatus } from 'react-native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
-import Constants from 'expo-constants';
 import type { Audio } from '../utils/audio';
-import { applyRecordingBackgroundAudioMode } from '../utils/recordingAudioMode';
 
 const KEEP_AWAKE_TAG = 'recotune-recording';
-
-export function isExpoGoClient(): boolean {
-  return Constants.executionEnvironment === 'storeClient';
-}
-
-export function warnExpoGoBackgroundRecording(): void {
-  if (!isExpoGoClient()) return;
-  Alert.alert(
-    'Expo Go',
-    'Фоновая запись микрофона в Expo Go ограничена. Для Studio/Recorder в фоне соберите dev build: npx expo run:android или run:ios.',
-  );
-}
 
 export interface RecordingBackgroundOptions {
   isRecording: boolean;
@@ -25,34 +11,20 @@ export interface RecordingBackgroundOptions {
   recRef: React.MutableRefObject<Audio.Recording | null>;
   /** True while user pressed STOP (ignore isDoneRecording from stopAndUnloadAsync) */
   stoppingRef?: React.MutableRefObject<boolean>;
-  playThroughEarpieceAndroid: boolean;
   onInBackgroundChange?: (inBackground: boolean) => void;
   /** OS or expo-av stopped the mic while UI still shows REC */
   onRecordingInterrupted?: () => void;
 }
 
-async function applyRecMode(playThroughEarpieceAndroid: boolean): Promise<void> {
-  await applyRecordingBackgroundAudioMode({ playThroughEarpieceAndroid });
-}
-
-/**
- * AppState + keep-awake + recording status guard for Studio / Recorder.
- * Does not stop recording on background — only re-applies audio session.
- */
+// The selected session must stay unchanged, including after a foreground retry.
 export function useRecordingBackground({
   isRecording,
   isRecordingRef,
   recRef,
   stoppingRef,
-  playThroughEarpieceAndroid,
   onInBackgroundChange,
   onRecordingInterrupted,
 }: RecordingBackgroundOptions): void {
-  const earpieceRef = useRef(playThroughEarpieceAndroid);
-  useEffect(() => {
-    earpieceRef.current = playThroughEarpieceAndroid;
-  }, [playThroughEarpieceAndroid]);
-
   const interruptedRef = useRef(onRecordingInterrupted);
   interruptedRef.current = onRecordingInterrupted;
 
@@ -63,8 +35,7 @@ export function useRecordingBackground({
       return;
     }
 
-    void activateKeepAwakeAsync(KEEP_AWAKE_TAG);
-    void applyRecMode(earpieceRef.current);
+    void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
 
     const rec = recRef.current;
     if (rec) {
@@ -80,13 +51,11 @@ export function useRecordingBackground({
       if (!isRecordingRef.current) return;
       const bg = next === 'background' || next === 'inactive';
       onInBackgroundChange?.(bg);
-      if (bg || next === 'active') {
-        void applyRecMode(earpieceRef.current);
-      }
     });
 
     return () => {
       sub.remove();
+      rec?.setOnRecordingStatusUpdate(null);
       deactivateKeepAwake(KEEP_AWAKE_TAG);
       onInBackgroundChange?.(false);
     };

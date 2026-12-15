@@ -11,7 +11,7 @@ export type PitchFrame = {
 };
 
 export const PITCH_FRAME_RING = {
-  /** ~50 s at melody cadence (32 ms). */
+  /** Live preview only. STOP uses the whole take. */
   maxFrames: 1600,
   /**
    * Melody transcription range (Hz). Must match the TunerEngine melody profile
@@ -32,7 +32,7 @@ export function createPitchFrame(input: {
   yinConfidence?: number | null;
 }): PitchFrame {
   const { frequency, signal, t, yinConfidence } = input;
-  if (!frequency || frequency < 55) {
+  if (!frequency || !Number.isFinite(frequency) || frequency < 28) {
     return {
       t,
       freq: null,

@@ -55,14 +55,6 @@ export async function ensureAutoChordProxySettings(): Promise<AutoChordProxyResu
         ...settings,
         chordFetchProxyUrl: url,
         chordFetchProxyUserSet: false,
-        enabled: {
-          ...settings.enabled,
-          amdm: true,
-          ultimate_guitar: true,
-          github: true,
-          lyrics: true,
-          chordpro_url: true,
-        },
         devProxyUrlHintDismissed: true,
       };
       await saveProviderSettings(next);

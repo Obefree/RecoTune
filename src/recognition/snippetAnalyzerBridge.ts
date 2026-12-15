@@ -1,3 +1,5 @@
+import { transcribeFromPitchFrames, type TranscriptionResult } from '../utils/melodyTranscription';
+import { createPitchFrame } from '../utils/pitchFrame';
 import * as FileSystem from 'expo-file-system/legacy';
 import type { WebView } from 'react-native-webview';
 
@@ -6,11 +8,12 @@ export type SnippetAudioAnalysis = {
   chroma: number[];
   estimatedKey: string;
   melodyMidi: number[];
+  transcription?: TranscriptionResult;
 };
 
 const ANALYZE_TIMEOUT_MS = 45_000;
 
-let webRef: WebView | null = null;
+let webRef: WebView<object> | null = null;
 let engineReady = false;
 let pending: {
   resolve: (v: SnippetAudioAnalysis) => void;
@@ -18,7 +21,7 @@ let pending: {
   timer: ReturnType<typeof setTimeout>;
 } | null = null;
 
-export function registerSnippetAnalyzerEngine(ref: WebView | null): void {
+export function registerSnippetAnalyzerEngine(ref: WebView<object> | null): void {
   webRef = ref;
 }
 
@@ -32,7 +35,7 @@ export function handleSnippetAnalyzerMessage(raw: string): void {
     bpm?: number;
     chroma?: number[];
     estimatedKey?: string;
-    melodyMidi?: number[];
+    pitchFrames?: Parameters<typeof createPitchFrame>[0][];
     msg?: string;
   };
   try {
@@ -56,14 +59,15 @@ export function handleSnippetAnalyzerMessage(raw: string): void {
     const p = pending;
     clearTimeout(p.timer);
     pending = null;
-    const melodyMidi = Array.isArray(msg.melodyMidi)
-      ? msg.melodyMidi.filter((n): n is number => typeof n === 'number' && n >= 36 && n <= 96)
-      : [];
+    const transcription = transcribeFromPitchFrames(
+      Array.isArray(msg.pitchFrames) ? msg.pitchFrames.map(createPitchFrame) : [],
+    );
     p.resolve({
       bpm: typeof msg.bpm === 'number' ? msg.bpm : 0,
       chroma: sum >= 0.25 ? chroma : [],
       estimatedKey: typeof msg.estimatedKey === 'string' ? msg.estimatedKey : '',
-      melodyMidi,
+      melodyMidi: transcription.segments.map(n => n.midi),
+      transcription,
     });
   }
 }

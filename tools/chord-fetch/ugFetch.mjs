@@ -55,8 +55,9 @@ function parseJsStore(html) {
   }
 }
 
-async function fetchHtml(url) {
+async function fetchHtml(url, signal) {
   const res = await fetch(url, {
+    signal,
     headers: {
       'User-Agent': UG_FETCH_UA,
       Accept: 'text/html,application/xhtml+xml',
@@ -165,14 +166,15 @@ function buildUgSearchQueries(artist, title) {
   return out;
 }
 
-async function searchUgCandidates(artist, title) {
+async function searchUgCandidates(artist, title, signal) {
   const queries = buildUgSearchQueries(artist, title);
   const rows = [];
   for (const q of queries) {
     const searchUrl = `https://www.ultimate-guitar.com/search.php?search_type=title&type=${UG_SEARCH_CHORDS}&value=${encodeURIComponent(q)}`;
     let text;
     try {
-      const { res, text: body } = await fetchHtml(searchUrl);
+      if (signal?.aborted) break;
+      const { res, text: body } = await fetchHtml(searchUrl, signal);
       if (res.status === 403 && !parseJsStore(body)) {
         return { blocked: true, rows: [], searchUrl };
       }
@@ -232,7 +234,7 @@ export async function searchUgByQuery(query) {
   const q = String(query ?? '').trim();
   if (q.length < 2) return [];
 
-  const search = await searchUgCandidates('', q);
+  const search = await searchUgCandidates('', q, AbortSignal.timeout(4200));
   if (search.blocked || !search.rows.length) return [];
 
   return search.rows

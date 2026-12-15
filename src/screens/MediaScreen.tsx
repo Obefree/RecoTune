@@ -28,6 +28,7 @@ export default function MediaScreen() {
   const { t } = useLocale();
   const { mediaSegHidden } = useTabBarVisibility();
 
+  const [capturing, setCapturing] = useState(false);
   const [segment, setSegment] = useState<Segment>('record');
 
 
@@ -61,6 +62,7 @@ export default function MediaScreen() {
 
               key={s.id}
 
+              disabled={capturing}
               onPress={() => setSegment(s.id)}
 
               style={[styles.segBtn, active && styles.segBtnActive]}
@@ -82,7 +84,7 @@ export default function MediaScreen() {
 
       <View style={styles.body}>
 
-        {segment === 'record' ? <RecorderScreen embedded /> : null}
+        {segment === 'record' ? <RecorderScreen embedded onCaptureChange={setCapturing} /> : null}
 
         {segment === 'play' ? <PlayerScreen /> : null}
 

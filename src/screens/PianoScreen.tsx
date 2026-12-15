@@ -1,19 +1,21 @@
 /**
  * Playable piano + mic detector (hit / miss vs the pressed key), not a tuner.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
-  Pressable, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions,
+  Linking, Pressable, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
-import { useFocusEffect } from '@react-navigation/native';
+import { useFocusEffect, useIsFocused } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import WebView from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import {
-  Audio, playReferenceTone, stopReferenceTone, startMetronomeClick, stopMetronomeClick,
-  preloadReferenceTones,
+  Audio,
+  startMetronomeClick, stopMetronomeClick,
 } from '../utils/audio';
 import TunerEngine, { type PitchMessage } from '../components/TunerEngine';
+import PianoKeyboard from '../components/PianoKeyboard';
+import { applyPlaybackAudioMode } from '../utils/playbackAudioMode';
 import MiniCentsStrip from '../components/MiniCentsStrip';
 import MetronomeBar from '../components/MetronomeBar';
 import type { HistoryPoint } from '../components/FrequencyChart';
@@ -29,105 +31,38 @@ const PITCH_MAX = 80;
 
 type Timbre = 'piano' | 'sine';
 
-const PianoKey = React.memo(function PianoKey({
-  hz, label, midi, sharp, hit, width, height, left, onPlay, onStop,
-}: {
-  hz: number;
-  label: string;
-  midi: number;
-  sharp: boolean;
-  hit: boolean;
-  width: number;
-  height: number;
-  left?: number;
-  onPlay: (hz: number, label: string) => void;
-  onStop: () => void;
-}) {
-  const [on, setOn] = useState(false);
-  const showOct = NOTE_NAMES[midi % 12] === 'C';
-  return (
-    <Pressable
-      onPressIn={() => {
-        setOn(true);
-        onPlay(hz, label);
-      }}
-      onPressOut={() => {
-        setOn(false);
-        onStop();
-      }}
-      pointerEvents="box-only"
-      style={[
-        sharp ? styles.black : styles.white,
-        hit && !on && (sharp ? styles.blackHeard : styles.whiteHeard),
-        on && (sharp ? styles.blackOn : styles.whiteOn),
-        sharp
-          ? { width, height, left: left ?? 0 }
-          : width > 0
-            ? { width, height }
-            : { flex: 1, height },
-      ]}
-      accessibilityRole="button"
-      accessibilityLabel={label}
-    >
-      {sharp ? null : (
-        <Text style={[styles.whiteLbl, (on || hit) && styles.lblOn]}>
-          {showOct ? label : NOTE_NAMES[midi % 12]}
-        </Text>
-      )}
-    </Pressable>
-  );
-});
+function keyName(note: number) {
+  return NOTE_NAMES[note % 12] + (Math.floor(note / 12) - 1);
+}
 
 export default function PianoScreen() {
   const insets = useSafeAreaInsets();
-  const { t } = useLocale();
-  const { height: windowH } = useWindowDimensions();
-  const [octaves, setOctaves] = useState<1 | 2>(2);
-  const [startMidi, setStartMidi] = useState(48);
+  const { t, locale } = useLocale();
+  const focused = useIsFocused();
+  const [octaves, setOctaves] = useState<1 | 2>(1);
+  const [startMidi, setStartMidi] = useState(60);
   const [timbre, setTimbre] = useState<Timbre>('piano');
-  const timbreRef = useRef<Timbre>('piano');
-  timbreRef.current = timbre;
-  const [sounding, setSounding] = useState<{ hz: number; label: string } | null>(null);
-  const [kbW, setKbW] = useState(0);
+  const [sustain, setSustain] = useState(false);
+  const [pressed, setPressed] = useState<number[]>([]);
+  const [target, setTarget] = useState<number | null>(null);
   const [clickOn, setClickOn] = useState(false);
   const [clickBpm, setClickBpm] = useState(METRONOME_BPM_DEFAULT);
   const [isActive, setIsActive] = useState(false);
   const [heard, setHeard] = useState<{ name: string; octave: number; cents: number; hz: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryPoint[]>([]);
-  const webViewRef = useRef<WebView>(null);
+  const webViewRef = useRef<WebView<object>>(null);
   const displayRef = useRef(new TunerPitchDisplay());
   const lastUiMs = useRef(0);
   const targetHzRef = useRef<number | null>(null);
   const span = octaves * 12;
   const maxStart = octaves === 1 ? 84 : 72;
 
-  const keys = useMemo(() => {
-    const out: { midi: number; hz: number; label: string; sharp: boolean }[] = [];
-    for (let midi = startMidi; midi < startMidi + span; midi++) {
-      const pc = midi % 12;
-      out.push({
-        midi,
-        hz: midiToHz(midi),
-        label: `${NOTE_NAMES[pc]}${Math.floor(midi / 12) - 1}`,
-        sharp: pc === 1 || pc === 3 || pc === 6 || pc === 8 || pc === 10,
-      });
-    }
-    return out;
-  }, [startMidi, span]);
-
   const detectRange = useMemo(() => {
     const lo = midiToHz(startMidi);
     const hi = midiToHz(startMidi + span - 1);
     return { minHz: Math.max(40, lo * 0.75), maxHz: Math.min(1400, hi * 2.2) };
   }, [startMidi, span]);
-
-  const whites = keys.filter(k => !k.sharp);
-  const blacks = keys.filter(k => k.sharp);
-  const whiteW = kbW > 0 ? kbW / whites.length : 0;
-  const blackW = whiteW * 0.62;
-  const whiteH = Math.max(octaves === 1 ? 188 : 156, Math.min(octaves === 1 ? 260 : 210, Math.round(windowH * (octaves === 1 ? 0.36 : 0.3))));
-  const blackH = Math.round(whiteH * 0.62);
 
   const stopListen = useCallback(() => {
     webViewRef.current?.injectJavaScript('window.stopTuner && window.stopTuner(); true;');
@@ -137,13 +72,16 @@ export default function PianoScreen() {
     setHeard(null);
   }, []);
 
-  useFocusEffect(useCallback(() => () => {
-    stopListen();
-    stopMetronomeClick();
-    void stopReferenceTone();
-    setClickOn(false);
-    setSounding(null);
-    targetHzRef.current = null;
+  useFocusEffect(useCallback(() => {
+    void applyPlaybackAudioMode();
+    return () => {
+      stopListen();
+      stopMetronomeClick();
+      setPressed([]);
+      setClickOn(false);
+      setTarget(null);
+      targetHzRef.current = null;
+    };
   }, [stopListen]));
 
   const handleMessage = useCallback((msg: PitchMessage) => {
@@ -200,14 +138,13 @@ export default function PianoScreen() {
     setIsActive(true);
   }, [t]);
 
-  const onKeyIn = useCallback((hz: number, label: string) => {
-    targetHzRef.current = hz;
-    void playReferenceTone(hz, { piano: timbreRef.current === 'piano', loop: true });
-    requestAnimationFrame(() => setSounding({ hz, label }));
-  }, []);
-
-  const onKeyOut = useCallback(() => {
-    void stopReferenceTone();
+  const onKeys = useCallback((notes: number[]) => {
+    setPressed(notes);
+    if (notes.length) {
+      const n = notes[notes.length - 1];
+      targetHzRef.current = midiToHz(n);
+      setTarget(n);
+    }
   }, []);
 
   const toggleClick = useCallback(() => {
@@ -230,15 +167,11 @@ export default function PianoScreen() {
     setStartMidi(m => Math.min(m, n === 1 ? 84 : 72));
   }, []);
 
-  useEffect(() => {
-    void preloadReferenceTones(keys.map(k => k.hz), { piano: timbre === 'piano', loop: true });
-  }, [keys, timbre]);
-
   const displayCents = heard?.cents ?? 0;
   const tuneColor = heard && isActive ? centsToColor(displayCents) : '#3a3a4a';
   const inTune = heard && isActive && Math.abs(displayCents) <= 5;
-  const loName = keys[0]?.label ?? '';
-  const hiName = keys[keys.length - 1]?.label ?? '';
+  const loName = keyName(startMidi);
+  const hiName = keyName(startMidi + span - 1);
   const heardMidi = heard ? 69 + 12 * Math.log2(heard.hz / 440) : null;
 
   return (
@@ -283,23 +216,39 @@ export default function PianoScreen() {
 
       <View style={styles.detectCard}>
         <View style={styles.detectRow}>
-          <View style={styles.detectCol}>
-            <Text style={styles.detectLbl}>{t('noteLabel')}</Text>
-            <Text style={[styles.detectNote, { color: heard && isActive ? tuneColor : '#2a2a3a' }]}>
-              {heard && isActive ? `${heard.name}${heard.octave}` : '–'}
-            </Text>
-          </View>
-          <View style={styles.detectMid}>
-            <Text style={[styles.centsVal, { color: heard && isActive ? tuneColor : '#2a2a3a' }]}>
-              {heard && isActive ? `${displayCents > 0 ? '+' : ''}${Math.round(displayCents)}` : '0'}
-              <Text style={styles.centsSuffix}> ¢</Text>
-            </Text>
-            {heard && isActive
-              ? inTune
+          {isActive ? <>
+            <View style={styles.detectCol}>
+              <Text style={styles.detectLbl}>{t('noteLabel')}</Text>
+              <Text style={[styles.detectNote, { color: heard ? tuneColor : '#555568' }]}>
+                {heard ? heard.name + heard.octave : '–'}
+              </Text>
+            </View>
+            <View style={styles.detectMid}>
+              <Text style={[styles.centsVal, { color: heard ? tuneColor : '#555568' }]}>
+                {heard ? (displayCents > 0 ? '+' : '') + Math.round(displayCents) : '–'}
+                <Text style={styles.centsSuffix}> ¢</Text>
+              </Text>
+              {heard ? inTune
                 ? <Text style={styles.hit}>{t('inTune')}</Text>
                 : <Text style={styles.miss}>{displayCents > 0 ? t('above') : t('below')}</Text>
-              : <Text style={styles.wait}>{isActive ? t('waiting') : sounding ? sounding.label : '–'}</Text>}
-          </View>
+                : <Text style={styles.wait}>{t('waiting')}</Text>}
+            </View>
+          </> : (
+            <View style={{ flex: 1 }}>
+              <Text style={styles.instrument}>{timbre === 'piano' ? 'YAMAHA C5' : t('pianoTimbreSine')}</Text>
+              <Text style={styles.notes} numberOfLines={1} adjustsFontSizeToFit>
+                {pressed.length ? pressed.map(keyName).join('   ') : target != null ? keyName(target) : loName + '  –  ' + hiName}
+              </Text>
+            </View>
+          )}
+          {timbre === 'piano' && (
+            <Pressable onPress={() => setSustain(v => !v)} accessibilityRole="switch"
+              accessibilityState={{ checked: sustain }} style={[styles.chip, { marginRight: 8 }, sustain && styles.chipOn]}>
+              <Text style={[styles.chipText, sustain && styles.chipTextOn]}>
+                {locale === 'ru' ? 'Педаль' : 'Sustain'}
+              </Text>
+            </Pressable>
+          )}
           <TouchableOpacity
             onPress={isActive ? stopListen : startListen}
             style={[styles.micBtn, isActive && styles.micBtnOn]}
@@ -308,9 +257,9 @@ export default function PianoScreen() {
             <Ionicons name={isActive ? 'mic' : 'mic-outline'} size={20} color={isActive ? '#0a0a0f' : '#e0e0e0'} />
           </TouchableOpacity>
         </View>
-        {sounding ? <Text style={styles.targetHint}>{t('pianoTarget')}: {sounding.label}</Text> : null}
+        {isActive && <Text style={styles.targetHint}>{t('pianoTarget')}: {target != null ? keyName(target) : '–'}</Text>}
         {error ? <Text style={styles.err}>{error}</Text> : null}
-        <MiniCentsStrip history={history} />
+        {isActive && <MiniCentsStrip history={history} />}
       </View>
 
       <View style={styles.octRow}>
@@ -331,45 +280,23 @@ export default function PianoScreen() {
         </Pressable>
       </View>
 
-      <View style={styles.spacer} />
-
-      <View
-        style={[styles.kbWrap, { height: whiteH, marginBottom: 10 }]}
-        onLayout={e => setKbW(e.nativeEvent.layout.width)}
-      >
-        <View style={[styles.whiteRow, { height: whiteH }]}>
-          {whites.map(k => (
-            <PianoKey
-              key={k.midi}
-              hz={k.hz}
-              label={k.label}
-              midi={k.midi}
-              sharp={false}
-              hit={heardMidi != null && Math.abs(heardMidi - k.midi) < 0.45}
-              width={whiteW}
-              height={whiteH}
-              onPlay={onKeyIn}
-              onStop={onKeyOut}
-            />
-          ))}
-        </View>
-        {kbW > 0
-          ? blacks.map(k => (
-            <PianoKey
-              key={k.midi}
-              hz={k.hz}
-              label={k.label}
-              midi={k.midi}
-              sharp
-              hit={heardMidi != null && Math.abs(heardMidi - k.midi) < 0.45}
-              width={blackW}
-              height={blackH}
-              left={whites.filter(wk => wk.midi < k.midi).length * whiteW - blackW / 2}
-              onPlay={onKeyIn}
-              onStop={onKeyOut}
-            />
-          ))
-          : null}
+      <View style={styles.keyboard}>
+        {focused && <PianoKeyboard
+          start={startMidi}
+          span={span}
+          timbre={timbre}
+          sustain={sustain}
+          heard={heardMidi != null && Math.abs(heardMidi - Math.round(heardMidi)) < 0.45 ? Math.round(heardMidi) : null}
+          onKeys={onKeys}
+        />}
+      </View>
+      <View style={styles.credits}>
+        <Text style={styles.credit} onPress={() => void Linking.openURL('https://github.com/Tonejs/audio/tree/master/salamander')}>
+          Salamander Grand Piano · Alexander Holm
+        </Text>
+        <Text style={styles.credit} onPress={() => void Linking.openURL('https://creativecommons.org/licenses/by/3.0/')}>
+          CC BY 3.0
+        </Text>
       </View>
     </View>
   );
@@ -394,7 +321,7 @@ const styles = StyleSheet.create({
   centsSuffix: { fontSize: 14, fontWeight: '400' },
   hit: { color: '#00e676', fontSize: 11, fontWeight: '800', letterSpacing: 1.2, marginTop: 2 },
   miss: { color: '#ffeb3b', fontSize: 11, fontWeight: '700', marginTop: 2 },
-  wait: { color: '#2a2a3a', fontSize: 13, marginTop: 2 },
+  wait: { color: '#88889a', fontSize: 13, marginTop: 2 },
   targetHint: { color: '#555', fontSize: 11, fontWeight: '600', marginBottom: 4 },
   err: { color: '#ff5252', fontSize: 11, marginBottom: 4 },
   micBtn: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#1e1e28', alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2a2a38' },
@@ -403,32 +330,10 @@ const styles = StyleSheet.create({
   octBtn: { paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#16161e', borderRadius: 10, borderWidth: 1, borderColor: '#2a2a38' },
   octBtnOff: { opacity: 0.35 },
   octBtnText: { color: '#bbb', fontSize: 12, fontWeight: '800' },
-  range: { color: '#555', fontSize: 12, fontWeight: '600', letterSpacing: 0.6 },
-  spacer: { flex: 1, minHeight: 6 },
-  kbWrap: { borderRadius: 12, overflow: 'hidden', backgroundColor: '#2a2a32' },
-  whiteRow: { flexDirection: 'row' },
-  white: {
-    backgroundColor: '#eceae3',
-    borderRightWidth: StyleSheet.hairlineWidth,
-    borderRightColor: '#c8c4b8',
-    justifyContent: 'flex-end',
-    alignItems: 'center',
-    paddingBottom: 12,
-  },
-  whiteOn: { backgroundColor: '#b8f5d0' },
-  whiteHeard: { backgroundColor: '#fff3bf' },
-  whiteLbl: { color: '#6a665c', fontSize: 12, fontWeight: '800' },
-  lblOn: { color: '#0a5c32' },
-  black: {
-    position: 'absolute',
-    top: 0,
-    backgroundColor: '#121218',
-    borderBottomLeftRadius: 6,
-    borderBottomRightRadius: 6,
-    borderWidth: 1,
-    borderColor: '#2a2a32',
-    zIndex: 2,
-  },
-  blackOn: { backgroundColor: '#00e676' },
-  blackHeard: { backgroundColor: '#c9a227' },
+  range: { color: '#aaaabb', fontSize: 12, fontWeight: '600', letterSpacing: 0.6 },
+  keyboard: { flex: 1, minHeight: 92, marginTop: 6 },
+  instrument: { fontSize: 10, fontWeight: '700', color: '#aaaabb', letterSpacing: 1.6 },
+  notes: { fontSize: 23, fontWeight: '700', color: '#bdf8dd', marginTop: 3, marginRight: 6 },
+  credits: { flexDirection: 'row', justifyContent: 'center', gap: 8, paddingVertical: 8 },
+  credit: { color: '#9393a7', fontSize: 10 },
 });

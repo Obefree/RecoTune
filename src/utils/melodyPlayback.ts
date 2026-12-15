@@ -197,13 +197,15 @@ function applyBpmDurationSnap(
   const sixteenthMs = 60000 / bpmApprox / 4;
   if (sixteenthMs < 40) return notes;
 
-  return notes.map(n => {
+  // Fall back to the original rhythm if snapping would collapse a fast run.
+  const starts = notes.map(n => Math.max(0, Math.round(n.startMs / sixteenthMs) * sixteenthMs));
+  if (starts.some((t, i) => i > 0 && t <= starts[i - 1])) return notes;
+  return notes.map((n, i) => {
     const snappedDur = Math.round(n.durationMs / sixteenthMs) * sixteenthMs;
-    const snappedStart = Math.round(n.startMs / sixteenthMs) * sixteenthMs;
+    const available = i + 1 < notes.length ? starts[i + 1] - starts[i] : Infinity;
     return {
-      ...n,
-      startMs: Math.max(0, snappedStart),
-      durationMs: Math.max(MELODY_PLAYBACK.ENGINE_MIN_DURATION_MS, snappedDur),
+      ...n, startMs: starts[i],
+      durationMs: Math.min(available, Math.max(MELODY_PLAYBACK.ENGINE_MIN_DURATION_MS, snappedDur)),
     };
   });
 }
@@ -312,7 +314,7 @@ export function buildMelodyPlaybackNotesFromSegments(
     const seg = segments[i];
     const next = segments[i + 1];
     const hardEnd = next ? Math.min(seg.endMs, next.startMs) : seg.endMs;
-    const sungDur = hardEnd - seg.startMs - (next ? noteGapMs : 0);
+    const sungDur = hardEnd - seg.startMs;
     let dur = Math.max(MELODY_PLAYBACK.ENGINE_MIN_DURATION_MS, sungDur);
     if (next) {
       const maxDur = Math.max(

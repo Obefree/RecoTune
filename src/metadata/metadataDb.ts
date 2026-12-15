@@ -22,67 +22,78 @@ function buildArtistSearchText(name: string): string {
   return normalizeSearchText(name);
 }
 
+const METADATA_WRITE_BATCH = 60;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, 0));
+}
+
 export async function upsertMetadataBatch(
   artists: MetadataArtistRow[],
   tracks: MetadataTrackRow[],
 ): Promise<{ artists: number; tracks: number }> {
   return enqueueSqliteWrite(async () => {
     const db = await getSongLibraryDb();
-    let artistCount = 0;
-    let trackCount = 0;
 
-    await db.withTransactionAsync(async () => {
-      for (const a of artists) {
-        const searchText = a.searchText || buildArtistSearchText(a.name);
-        await db.runAsync(
-          `INSERT INTO metadata_artists (id, name, sort_name, mbid, search_text)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name,
-             sort_name = excluded.sort_name,
-             mbid = excluded.mbid,
-             search_text = excluded.search_text`,
-          a.id,
-          a.name,
-          a.sortName ?? a.name,
-          a.mbid ?? null,
-          searchText,
-        );
-        artistCount += 1;
-      }
+    if (artists.length > 0) {
+      await db.withTransactionAsync(async () => {
+        for (const a of artists) {
+          const searchText = a.searchText || buildArtistSearchText(a.name);
+          await db.runAsync(
+            `INSERT INTO metadata_artists (id, name, sort_name, mbid, search_text)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               sort_name = excluded.sort_name,
+               mbid = excluded.mbid,
+               search_text = excluded.search_text`,
+            a.id,
+            a.name,
+            a.sortName ?? a.name,
+            a.mbid ?? null,
+            searchText,
+          );
+        }
+      });
+      await yieldToEventLoop();
+    }
 
-      for (const t of tracks) {
-        const searchText = t.searchText || buildTrackSearchText(t);
-        await db.runAsync(
-          `INSERT INTO metadata_tracks (
-             id, artist_id, artist_name, title, album, year, duration_ms, mbid, search_text, builtin_song_id
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             artist_id = excluded.artist_id,
-             artist_name = excluded.artist_name,
-             title = excluded.title,
-             album = excluded.album,
-             year = excluded.year,
-             duration_ms = excluded.duration_ms,
-             mbid = excluded.mbid,
-             search_text = excluded.search_text,
-             builtin_song_id = excluded.builtin_song_id`,
-          t.id,
-          t.artistId,
-          t.artistName,
-          t.title,
-          t.album ?? null,
-          t.year ?? null,
-          t.durationMs ?? null,
-          t.mbid ?? null,
-          searchText,
-          t.builtinSongId ?? null,
-        );
-        trackCount += 1;
-      }
-    });
+    for (let i = 0; i < tracks.length; i += METADATA_WRITE_BATCH) {
+      const slice = tracks.slice(i, i + METADATA_WRITE_BATCH);
+      await db.withTransactionAsync(async () => {
+        for (const t of slice) {
+          const searchText = t.searchText || buildTrackSearchText(t);
+          await db.runAsync(
+            `INSERT INTO metadata_tracks (
+               id, artist_id, artist_name, title, album, year, duration_ms, mbid, search_text, builtin_song_id
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               artist_id = excluded.artist_id,
+               artist_name = excluded.artist_name,
+               title = excluded.title,
+               album = excluded.album,
+               year = excluded.year,
+               duration_ms = excluded.duration_ms,
+               mbid = excluded.mbid,
+               search_text = excluded.search_text,
+               builtin_song_id = excluded.builtin_song_id`,
+            t.id,
+            t.artistId,
+            t.artistName,
+            t.title,
+            t.album ?? null,
+            t.year ?? null,
+            t.durationMs ?? null,
+            t.mbid ?? null,
+            searchText,
+            t.builtinSongId ?? null,
+          );
+        }
+      });
+      await yieldToEventLoop();
+    }
 
-    return { artists: artistCount, tracks: trackCount };
+    return { artists: artists.length, tracks: tracks.length };
   });
 }
 

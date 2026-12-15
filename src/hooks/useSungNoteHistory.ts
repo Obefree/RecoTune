@@ -9,7 +9,7 @@ import {
 import {
   type PitchFrame,
   createPitchFrame,
-  pushPitchFrameRing,
+  PITCH_FRAME_RING,
 } from '../utils/pitchFrame';
 import {
   ChartFreqStabilizer,
@@ -54,6 +54,7 @@ function toRegisteredEvent(note: SungNote): RegisteredNoteEvent {
 export function useSungNoteHistory() {
   const chartStabilizerRef = useRef(new ChartFreqStabilizer());
   const chartRecordingRef = useRef(true);
+  const lastPreview = useRef(-Infinity);
   const pitchFrameRingRef = useRef<PitchFrame[]>([]);
   const lastChartPtMsRef = useRef(0);
   const chartOriginRef = useRef<number | null>(null);
@@ -67,6 +68,7 @@ export function useSungNoteHistory() {
   const reset = useCallback(() => {
     chartStabilizerRef.current.reset();
     chartRecordingRef.current = true;
+    lastPreview.current = -Infinity;
     pitchFrameRingRef.current = [];
     lastChartPtMsRef.current = 0;
     setNotes([]);
@@ -99,20 +101,10 @@ export function useSungNoteHistory() {
     );
   }, []);
 
-  const beginRecording = useCallback(() => {
-    chartRecordingRef.current = true;
-    chartStabilizerRef.current.reset();
-    lastChartPtMsRef.current = 0;
-    chartOriginRef.current = null;
-    setChartLayoutOriginTs(null);
-    pitchFrameRingRef.current = [];
-    setPitchFrames([]);
-    setNotes([]);
-    setPitchHistory([]);
-    setRegisteredEvents([]);
-  }, []);
+  const beginRecording = reset;
 
   const feed = useCallback((sample: SungNoteFeedSample) => {
+    if (!chartRecordingRef.current) return;
     const ts = sample.ts
       ?? (typeof performance !== 'undefined' ? performance.now() : Date.now());
     const frameFreq = sample.frameFrequency ?? sample.frequency;
@@ -126,8 +118,12 @@ export function useSungNoteHistory() {
       cents: sample.frameCents ?? sample.cents,
       yinConfidence: sample.yinConfidence,
     });
-    pitchFrameRingRef.current = pushPitchFrameRing(pitchFrameRingRef.current, frame);
-    setPitchFrames(pitchFrameRingRef.current);
+    // Keep the entire take for STOP. Only the live preview needs a bounded window.
+    pitchFrameRingRef.current.push(frame);
+    if (ts - lastPreview.current >= 110) {
+      lastPreview.current = ts;
+      setPitchFrames(pitchFrameRingRef.current.slice(-PITCH_FRAME_RING.maxFrames));
+    }
 
     const stabilizedChart =
       chartSource != null && chartSource >= 55

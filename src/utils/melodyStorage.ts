@@ -1,4 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy';
+import type { TranscriptionResult } from './melodyTranscription';
 import type { SungNote } from './sungNoteDetector';
 import type { QuantizedNote } from './melodyKeyQuantize';
 
@@ -9,6 +10,7 @@ export interface SavedMelody {
   id: string;
   name: string;
   notes: SungNote[];
+  transcription?: TranscriptionResult;
   key?: string;
   bpm?: number;
   chords?: string[];
@@ -33,6 +35,7 @@ async function ensureDir(): Promise<void> {
 export async function saveMelodyFile(data: {
   name: string;
   notes: SungNote[];
+  transcription?: TranscriptionResult;
   key?: string;
   bpm?: number;
   chords?: string[];
@@ -45,6 +48,7 @@ export async function saveMelodyFile(data: {
     id,
     name: data.name.trim() || id,
     notes: data.notes,
+    transcription: data.transcription,
     key: data.key,
     bpm: data.bpm,
     chords: data.chords,

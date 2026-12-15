@@ -7,9 +7,9 @@
  * Keep in sync with the TS source. `npm run verify-chord-normalize` guards it.
  */
 
-const ROOT = '[A-H](?:#|b|♯|♭)?';
+const ROOT = '(?:[A-H]|С(?=[#b♯♭]?[5⁵]))(?:#|b|♯|♭)?';
 const CHORD_PIECE =
-  '(?:maj7|maj9|maj|min|dim7|dim|aug|sus4|sus2|sus|add\\d+|m7b5|m7-5|m11|m13|m7|m9|m6|m(?!aj)|6\\/9|7\\+|7-|9\\+|11|13|7|9|6|2|4|5|°|Ø|\\+)';
+  '(?:maj7|maj9|maj|min|dim7|dim|aug|sus4|sus2|sus|add\\d+|m7b5|m7-5|m11|m13|m7|m9|m6|m(?!aj)|6\\/9|7\\+|7-|9\\+|11|13|7|9|6|2|4|5|⁵|°|Ø|\\+)';
 const CHORD_ALTER = '(?:\\/(?:5[-+−]|9|11)|[-+−]5|b5|#5)?';
 const CHORD_SLASH = `(?:\\/${ROOT})?`;
 const CHORD_FRET = '(?:\\(\\s*(?:[IVXivx]+|\\d{1,2})\\s*\\))?';
@@ -102,7 +102,7 @@ function isBareWordChordToken(token, opts) {
 }
 
 function splitTokenPunctuation(token) {
-  const keep = /[A-Za-z0-9[\]#♯♭/+−-]/;
+  const keep = /[A-Za-zСс⁵0-9[\]#♯♭/+−-]/;
   let start = 0;
   while (start < token.length && !keep.test(token[start])) start += 1;
   let end = token.length;

@@ -14,10 +14,11 @@ import {
   type RecordingStatus,
 } from 'expo-audio';
 import * as FileSystem from 'expo-file-system/legacy';
+import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 
 import { beatIntervalMs, clampMetronomeBpm } from './metronomeClick';
-import { setMappedAudioModeAsync, applyPlaybackAudioMode, type LegacyAudioMode } from './playbackAudioMode';
+import { claimCapture, releaseCapture, setMappedAudioModeAsync, applyPlaybackAudioMode, type LegacyAudioMode } from './playbackAudioMode';
 import { normalizePlaybackUri } from './playbackUri';
 
 export type AVPlaybackStatus =
@@ -46,7 +47,8 @@ type NativeRecorder = {
   isRecording: boolean;
   prepareToRecordAsync: (options?: Partial<RecordingOptions>) => Promise<void>;
   record: () => void;
-  stop: () => Promise<void>;
+  stop: () => Promise<void | { url?: string | null }>;
+  release?: () => void;
   getStatus?: () => { url?: string | null };
   getAvailableInputs: () => { name: string; type: string; uid: string }[] | Promise<{ name: string; type: string; uid: string }[]>;
   getCurrentInput: () => Promise<{ name: string; type: string; uid: string }>;
@@ -57,8 +59,11 @@ type NativeRecorder = {
 function recorderUri(rec: NativeRecorder | null, extra?: string | null): string | null {
   if (extra) return extra;
   if (!rec) return null;
-  const fromStatus = typeof rec.getStatus === 'function' ? rec.getStatus()?.url : null;
-  return rec.uri || fromStatus || null;
+  try {
+    return rec.uri || rec.getStatus?.().url || null;
+  } catch {
+    return null;
+  }
 }
 
 function flattenRecordingOptions(options: RecordingOptions): Partial<RecordingOptions> {
@@ -145,7 +150,7 @@ export namespace Audio {
         player.volume = Math.max(0, Math.min(1, initialStatus.volume));
       }
       if (initialStatus.positionMillis && initialStatus.positionMillis > 0) {
-        await player.seekTo(initialStatus.positionMillis / 1000);
+        await sound.cueAsync(initialStatus.positionMillis);
       }
       if (onPlaybackStatusUpdate) sound.setOnPlaybackStatusUpdate(onPlaybackStatusUpdate);
       if (initialStatus.shouldPlay) player.play();
@@ -192,6 +197,13 @@ export namespace Audio {
     async replayAsync(): Promise<void> {
       await this.player.seekTo(0);
       this.player.play();
+    }
+
+    /** Pre-roll before a synchronized start. Android seekTo resolves while ExoPlayer is buffering. */
+    async cueAsync(positionMillis: number): Promise<void> {
+      this.player.pause();
+      await this.setPositionAsync(positionMillis);
+      await waitUntilLoaded(this.player);
     }
 
     async setPositionAsync(positionMillis: number): Promise<void> {
@@ -247,37 +259,117 @@ export namespace Audio {
       if (next) this.lastUri = next;
     }
 
-    async prepareToRecordAsync(options?: RecordingOptions): Promise<void> {
-      const opts: RecordingOptions = {
-        ...(options ?? RecordingPresets.HIGH_QUALITY),
-        directory: 'document',
-      };
+    private capturing = false;
+    private started = false;
+    foregroundOnly = false;
+    usedStandardQuality = false;
+
+    private async prepare(options: RecordingOptions, probe = false) {
       this.lastUri = null;
-      this.rec = createNativeRecorder(opts);
-      // Nested options: expo-audio's prototype shim flattens via createRecordingOptions.
-      await this.rec.prepareToRecordAsync(opts);
+      this.rec = createNativeRecorder(options);
+      // AudioManager enumerates inputs without a prepared MediaRecorder on Android.
+      if (probe && Platform.OS === 'android') return;
+      await this.rec.prepareToRecordAsync();
       this.rememberUri();
     }
 
-    async startAsync(): Promise<void> {
-      if (!this.rec) throw new Error('Recording is not prepared');
-      this.rec.record();
-      this.rememberUri();
+    async prepareForInputProbe(options: RecordingOptions) {
+      await this.prepare({ ...options, directory: 'cache' }, true);
+    }
+
+    private releaseNative() {
+      const rec = this.rec;
+      this.rec = null;
+      this.started = false;
+      try { this.statusSub?.remove(); } catch {}
+      this.statusSub = null;
+      try { rec?.release?.(); } catch {}
+    }
+
+    async captureAsync(options: RecordingOptions, config: {
+      background?: boolean;
+      earpiece?: boolean;
+      configureInput?: () => Promise<void>;
+      current?: () => boolean;
+    } = {}): Promise<boolean> {
+      claimCapture(this);
+      this.capturing = true;
+      const active = () => config.current?.() !== false;
+      const background = !!config.background && Constants.executionEnvironment !== 'storeClient';
+      const attempts = [{ options, background }];
+      if (background && Platform.OS === 'android') attempts.push({ options, background: false });
+      if (options.numberOfChannels !== 1 || options.sampleRate !== 44100 || options.bitRate !== 128000 || options.android.audioSource) {
+        attempts.push({
+          options: { ...RecordingPresets.HIGH_QUALITY, numberOfChannels: 1, sampleRate: 44100, bitRate: 128000 },
+          background: false,
+        });
+      }
+      let error: unknown;
+      try {
+        for (const attempt of attempts) {
+          if (!active()) return false;
+          this.foregroundOnly = !attempt.background;
+          this.usedStandardQuality = attempt.options !== options;
+          try {
+            await setMappedAudioModeAsync({
+              allowsRecording: true,
+              allowsBackgroundRecording: attempt.background,
+              shouldPlayInBackground: attempt.background,
+              shouldRouteThroughEarpiece: config.earpiece ?? false,
+            }, this);
+            if (!active()) return false;
+            await this.prepare({ ...attempt.options, directory: 'document' });
+            if (!active()) return false;
+            await config.configureInput?.();
+            if (!active()) return false;
+            const rec = this.rec!;
+            rec.record();
+            if (!rec.isRecording) throw new Error('Микрофон не начал запись.');
+            this.started = true;
+            this.rememberUri();
+            return true;
+          } catch (e) {
+            error = e;
+            this.releaseNative();
+          }
+        }
+        throw error;
+      } finally {
+        if (!this.started) {
+          this.releaseNative();
+          this.releaseSession();
+          await applyPlaybackAudioMode();
+        }
+      }
+    }
+
+    private releaseSession() {
+      if (!this.capturing) return;
+      this.capturing = false;
+      releaseCapture(this);
     }
 
     async stopAndUnloadAsync(): Promise<void> {
-      if (!this.rec) return;
-      const rec = this.rec as NativeRecorder & { release?: () => void };
+      const rec = this.rec;
+      if (!rec) return;
       try {
-        await rec.stop();
-      } catch {}
-      this.rememberUri();
-      this.statusSub?.remove();
-      this.statusSub = null;
-      this.rec = null;
-      try {
-        rec.release?.();
-      } catch {}
+        if (this.started) {
+          this.rememberUri();
+          const result = await rec.stop();
+          // Android can resolve stop() without a URL when MediaRecorder.stop failed.
+          if (Platform.OS === 'android' && result && !result.url) {
+            throw new Error('Нет аудиоданных. Проверьте микрофон и запишите несколько секунд.');
+          }
+          this.rememberUri(result?.url);
+          if (!this.lastUri) throw new Error('Не удалось получить файл записи.');
+        }
+      } catch (error) {
+        this.lastUri = null;
+        throw error;
+      } finally {
+        this.releaseNative();
+        this.releaseSession();
+      }
     }
 
     getURI(): string | null {
@@ -307,7 +399,12 @@ export namespace Audio {
       this.statusSub = null;
       if (!cb || !this.rec) return;
       this.statusSub = this.rec.addListener('recordingStatusUpdate', (status: RecordingStatus) => {
-        this.rememberUri(status.url);
+        if (status.hasError) this.lastUri = null;
+        else this.rememberUri(status.url);
+        if (status.isFinished) {
+          this.releaseNative();
+          this.releaseSession();
+        }
         cb({ isDoneRecording: status.isFinished });
       });
     }
@@ -364,10 +461,6 @@ function encodeMonoWav(samples: Int16Array, sampleRate: number): Uint8Array {
 }
 
 const TONE_SR = 22050;
-const PIANO_PARTIALS: [number, number][] = [
-  [1, 1], [2, 0.42], [3, 0.18], [4, 0.08], [5, 0.04],
-];
-
 function exactLoopSize(freq: number, sampleRate: number): { n: number; periods: number } {
   const periods = Math.max(12, Math.round(freq * 0.18));
   const n = Math.max(48, Math.round(periods * sampleRate / freq));
@@ -399,14 +492,6 @@ function periodicTone(freq: number, partials: [number, number][], peakTarget: nu
   return normalizePcm(raw, peakTarget);
 }
 
-function pianoPeak(freq: number): number {
-  if (freq < 100) return 0.64;
-  if (freq < 150) return 0.54;
-  if (freq < 220) return 0.44;
-  if (freq < 350) return 0.36;
-  return 0.32;
-}
-
 function repeatToMinDuration(period: Int16Array, minSeconds: number, sampleRate: number): Int16Array {
   const minN = Math.round(sampleRate * minSeconds);
   if (period.length >= minN) return period;
@@ -429,27 +514,6 @@ function sineSamples(freq: number, durationMs: number, sampleRate = TONE_SR, sea
     data[i] = Math.round(Math.sin(2 * Math.PI * freq * (i / sampleRate)) * 0.28 * env * 32767);
   }
   return data;
-}
-
-function pianoSustainSamples(freq: number): Int16Array {
-  return repeatToMinDuration(periodicTone(freq, PIANO_PARTIALS, pianoPeak(freq)), 0.9, TONE_SR);
-}
-
-function pianoSamples(freq: number, durationMs = 820, sampleRate = TONE_SR): Int16Array {
-  const n = Math.max(1, Math.floor(sampleRate * durationMs / 1000));
-  const raw = new Float32Array(n);
-  const attack = Math.max(1, Math.floor(sampleRate * 0.006));
-  for (let i = 0; i < n; i++) {
-    const t = i / sampleRate;
-    const env = Math.min(1, i / attack) * Math.exp(-t * 2.8);
-    let s = 0;
-    for (let p = 0; p < PIANO_PARTIALS.length; p++) {
-      const [k, a] = PIANO_PARTIALS[p];
-      s += a * Math.sin(2 * Math.PI * k * freq * t + k * 0.6);
-    }
-    raw[i] = s * env;
-  }
-  return normalizePcm(raw, 0.26);
 }
 
 /** One beat: short wood tick + silence. Looped by the player — no JS timer, no overlay. */
@@ -485,8 +549,8 @@ const toneFiles = new Map<string, string>();
 const tonePlayers = new Map<string, Audio.Sound>();
 const toneLoading = new Map<string, Promise<Audio.Sound>>();
 
-function toneCacheKey(hz: number, piano: boolean, loop: boolean): string {
-  return `v5-${piano ? 'p' : 's'}${loop ? 'L' : ''}-${Math.round(hz)}`;
+function toneCacheKey(hz: number, loop: boolean): string {
+  return `v7-s${loop ? 'L' : ''}-${Math.round(hz)}`;
 }
 
 async function ensurePlaybackMode(): Promise<void> {
@@ -507,16 +571,14 @@ function discardSound(s: Audio.Sound | null): void {
   void s.stopAsync().catch(() => {}).finally(() => { void s.unloadAsync().catch(() => {}); });
 }
 
-async function ensureToneFile(hz: number, piano: boolean, loop: boolean): Promise<string> {
-  const key = toneCacheKey(hz, piano, loop);
+export async function ensureToneFile(hz: number, loop: boolean): Promise<string> {
+  const key = toneCacheKey(hz, loop);
   const hit = toneFiles.get(key);
   if (hit) return hit;
   const path = `${FileSystem.cacheDirectory ?? ''}recotune-tone-${key}.wav`;
   const cached = await FileSystem.getInfoAsync(path);
   if (!cached.exists) {
-    const pcm = loop
-      ? (piano ? pianoSustainSamples(hz) : sineSamples(hz, 400, TONE_SR, true))
-      : (piano ? pianoSamples(hz) : sineSamples(hz, 900, TONE_SR));
+    const pcm = sineSamples(hz, loop ? 400 : 900, TONE_SR, loop);
     await writeWavFile(path, pcm, TONE_SR);
   }
   toneFiles.set(key, path);
@@ -553,25 +615,6 @@ async function loadTonePlayer(key: string, path: string, volume: number, loop: b
   }
 }
 
-export async function preloadReferenceTones(
-  freqs: number[],
-  opts?: { loop?: boolean; piano?: boolean },
-): Promise<void> {
-  await ensurePlaybackMode();
-  const loop = opts?.loop !== false;
-  const piano = !!opts?.piano;
-  const volume = piano ? 0.72 : 0.55;
-  for (const hz of freqs) {
-    if (!(hz > 20 && hz < 4000)) continue;
-    const key = toneCacheKey(hz, piano, loop);
-    try {
-      const path = await ensureToneFile(hz, piano, loop);
-      await loadTonePlayer(key, path, volume, loop);
-    } catch {}
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
-  }
-}
-
 export async function stopReferenceTone(): Promise<void> {
   toneGen += 1;
   activeToneKey = null;
@@ -580,21 +623,20 @@ export async function stopReferenceTone(): Promise<void> {
   pauseTone(s);
 }
 
-/** Tuner drone or piano hit. */
-export async function playReferenceTone(hz: number, opts?: { loop?: boolean; piano?: boolean }): Promise<void> {
+/** Tuner reference tone. */
+export async function playReferenceTone(hz: number, opts?: { loop?: boolean }): Promise<void> {
   if (!(hz > 20 && hz < 4000)) return;
   const loop = !!opts?.loop;
-  const piano = !!opts?.piano;
-  const key = toneCacheKey(hz, piano, loop);
+  const key = toneCacheKey(hz, loop);
   if (activeToneKey === key && toneSound) return;
   const gen = ++toneGen;
   activeToneKey = key;
   if (toneSound && tonePlayers.get(key) !== toneSound) pauseTone(toneSound);
   await ensurePlaybackMode();
   if (gen !== toneGen) return;
-  const path = await ensureToneFile(hz, piano, loop);
+  const path = await ensureToneFile(hz, loop);
   if (gen !== toneGen) return;
-  const sound = await loadTonePlayer(key, path, piano ? 0.72 : 0.55, loop);
+  const sound = await loadTonePlayer(key, path, 0.55, loop);
   if (gen !== toneGen) return;
   if (toneSound && toneSound !== sound) pauseTone(toneSound);
   await sound.setPositionAsync(0);

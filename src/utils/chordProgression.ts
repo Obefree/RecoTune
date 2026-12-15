@@ -1,21 +1,21 @@
-import { CHORD_BRACKET_GLOBAL_RE, CHORD_TOKEN_RE } from './chordToken';
+import { normalizePowerChord, CHORD_BRACKET_GLOBAL_RE, CHORD_TOKEN_RE } from './chordToken';
 
 function cleanChordToken(token: string): string {
-  return token
+  return normalizePowerChord(token
     .trim()
     .replace(/[|,;]+$/g, '')
     .replace(/^\[/, '')
     .replace(/\]$/, '')
     .replace(/\u266f/g, '#')
     .replace(/\u266d/g, 'b')
-    .replace(/\u2212/g, '-');
+    .replace(/\u2212/g, '-')
+    .replace(/^([a-h])|\/([a-h])$/, match => match.toUpperCase()));
 }
 
 export function isChordToken(token: string): boolean {
   const clean = cleanChordToken(token);
   if (!clean) return false;
-  if (/^[AI]$/i.test(clean)) return false;
-  if (clean.length === 1 && !/^[BCDEFGH]$/i.test(clean)) return false;
+  if (/^I$/i.test(clean)) return false;
   return CHORD_TOKEN_RE.test(clean);
 }
 
@@ -40,13 +40,14 @@ export function findNextBracketChord(
 
 export function extractChordSequence(input?: string | null): string[] {
   if (!input?.trim()) return [];
-  const fromBrackets = [...input.matchAll(CHORD_BRACKET_GLOBAL_RE)].map(m => cleanChordToken(m[1]));
-  const plain = input
-    .replace(CHORD_BRACKET_GLOBAL_RE, ' ')
-    .split(/[\s,;|]+/)
-    .map(cleanChordToken)
-    .filter(Boolean);
-  return [...fromBrackets, ...plain].filter(isChordToken);
+  // Marked lyrics take precedence. Words such as 'am' or 'A' in the lyrics
+  // are not additional chords. Keep A major in a real progression.
+  const marked = [...input.matchAll(CHORD_BRACKET_GLOBAL_RE)].map(m => cleanChordToken(m[1]));
+  if (marked.length) return marked;
+  return input.split(/\r?\n/).flatMap(line => {
+    const tokens = line.split(/[\s,;|]+/).filter(Boolean);
+    return tokens.every(isChordToken) ? tokens.map(cleanChordToken) : [];
+  });
 }
 
 export function looksLikeChordQuery(query: string): boolean {

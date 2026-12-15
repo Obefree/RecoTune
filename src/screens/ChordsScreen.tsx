@@ -1,8 +1,8 @@
 ﻿import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, ScrollView,
-  ActivityIndicator, Alert, TextInput, Platform, Modal, FlatList, SectionList,
-  useWindowDimensions, Pressable, BackHandler,
+  ActivityIndicator, Alert, TextInput, Platform, Modal, FlatList, SectionList, StatusBar as RNStatusBar,
+  useWindowDimensions, Pressable, BackHandler, Keyboard,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import WebView from 'react-native-webview';
@@ -19,20 +19,19 @@ import {
   deleteUserSong,
   getFavoriteIds,
   setFavorite,
-  filterSongsQuick,
 } from '../services/initSongLibrary';
-import { listOfflineCatalogSongs } from '../catalog/offlineCatalog';
 import { importLegacyArchiveCatalog } from '../db/legacyArchiveImport';
 import {
+  hasAnnotatedLyrics,
   hasCatalogTab,
   hasVerifiedPracticeLyrics,
   needsOnDemandChordFetch,
-  PROGRESSION_ONLY_HINT,
   resolveLyricsText,
   resolveSongEntry,
   songContentBadge,
   songContentBadgeLabel,
 } from '../utils/songContent';
+import { prepareOfflineCatalog, peekCatalogArtists, type CatalogArtist } from '../catalog/offlineCatalog';
 import { isTablatureLine } from '../utils/chordLyricsNormalize';
 import {
   formatTransposeLabel,
@@ -48,7 +47,8 @@ import {
   setPracticeLyricsZoom,
   setSongTranspose,
 } from '../settings/practiceDisplaySettings';
-import { probeRemoteChordSearch } from '../providers/remoteChordSearch';
+import { useLibrarySearch } from '../providers/useLibrarySearch';
+import { indexSong, searchLibrary } from '../catalog/librarySearch';
 import { getMetadataTrackCount } from '../metadata/metadataDb';
 import {
   formatMetadataSyncError,
@@ -96,7 +96,6 @@ import {
 } from '../providers/providerSettings';
 import {
   PROVIDER_BADGE_COLORS,
-  type ProviderId,
 } from '../providers/types';
 import { parseChordProText, chordProToSongEntry } from '../utils/chordProParse';
 import { normalizeLyricsChords } from '../utils/chordLyricsNormalize';
@@ -116,6 +115,9 @@ import { ensureSongInUserLibrary } from '../library/persistProviderSong';
 import { CHORD_DIAGRAM_OPTIONS, getDiagramOption } from '../data/chordShapes';
 import { getFullChordReferenceCatalog } from '../data/basicChordCatalog';
 import { resolveChordShape } from '../data/chordShapeResolve';
+import { captureInProgress } from '../utils/playbackAudioMode';
+import { assertFreshRecordingFile } from '../utils/playbackUri';
+import { buildRecordingOptions, DEFAULT_QUALITY } from '../utils/qualitySettings';
 import { Audio, startMetronomeClick, stopMetronomeClick } from '../utils/audio';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
@@ -123,8 +125,9 @@ import * as DocumentPicker from 'expo-document-picker';
 import FrequencyChart, { type HistoryPoint, type PitchSegmentOverlay } from '../components/FrequencyChart';
 import { useLocale } from '../context/LocaleContext';
 import { clampMetronomeBpm } from '../utils/metronomeClick';
-import { frequencyToNote } from '../utils/noteUtils';
-import { findBestSongMatch, findBuiltinVerifiedMatch, findVerifiedCatalogMatch } from '../utils/songMatch';
+import { CHORD_INTERVALS, matchesPracticeChord, chordSymbolToMidiNotes } from '../utils/melodyChords';
+import { frequencyToNote, NOTE_NAMES as NOTE_NAMES_FLAT } from '../utils/noteUtils';
+import { findBestSongMatch } from '../utils/songMatch';
 import { extractChordSequence, findNextBracketChord } from '../utils/chordProgression';
 import { canonicalizeArtist, compareCatalogLabel, preferArtistLabel } from '../utils/artistName';
 import { fetchLyricsForTrack } from '../utils/lyricsApi';
@@ -165,66 +168,31 @@ function chordColor(conf: number): string {
 }
 
 /* ─── Chord tones from chord name ─── */
-const NOTE_NAMES_FLAT = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-const CHORD_INTERVALS: Record<string, number[]> = {
-  '':     [0,4,7],
-  'm':    [0,3,7],
-  '7':    [0,4,7,10],
-  'maj7': [0,4,7,11],
-  'm7':   [0,3,7,10],
-  'dim':  [0,3,6],
-  'aug':  [0,4,8],
-  'sus2': [0,2,7],
-  'sus4': [0,5,7],
-};
 function parseChordTones(chordName: string): string[] {
-  if (!chordName || chordName === '?' || chordName === '—') return [];
-  let rootIdx = -1;
-  // Try 2-char root first (e.g. C#), then 1-char
-  for (let len = 2; len >= 1; len--) {
-    const candidate = chordName.slice(0, len);
-    const idx = NOTE_NAMES_FLAT.indexOf(candidate);
-    if (idx >= 0) { rootIdx = idx; break; }
-  }
-  if (rootIdx < 0) return [];
-  const rootName = chordName.slice(0, rootIdx >= 0 && NOTE_NAMES_FLAT[rootIdx].length > 1 ? 2 : 1);
-  const suffix   = chordName.slice(rootName.length);
-  const intervals = CHORD_INTERVALS[suffix];
-  if (!intervals) return [];
-  return intervals.map(iv => NOTE_NAMES_FLAT[(rootIdx + iv) % 12]);
+  return chordSymbolToMidiNotes(chordName).map(m => NOTE_NAMES_FLAT[m % 12]);
 }
 
 /* ─── WebView HTML — chord detection + HPS pitch detection ─── */
 const ENGINE_HTML = `<!DOCTYPE html><html><body style="margin:0;background:#000"><script>
-const NOTE=[' C','C#',' D','D#',' E',' F','F#',' G','G#',' A','A#',' B'];
-const TEMPLATES={
-  '':    [0,4,7],
-  'm':   [0,3,7],
-  '7':   [0,4,7,10],
-  'maj7':[0,4,7,11],
-  'm7':  [0,3,7,10],
-  'dim': [0,3,6],
-  'aug': [0,4,8],
-  'sus2':[0,2,7],
-  'sus4':[0,5,7],
-};
+const NOTE=${JSON.stringify(NOTE_NAMES_FLAT)};
+const TEMPLATES=${JSON.stringify(CHORD_INTERVALS)};
 const SIMPLICITY={'':0.32,'m':0.32,'7':0.06,'maj7':-0.55,'m7':-0.45,'dim':0.06,'aug':-0.05,'sus2':0.06,'sus4':0.06};
 const MAJOR_P=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88];
 const MINOR_P=[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
 
-let ctx,analyser,src,running=false;
+let ctx,analyser,src,stream,timer,running=false,generation=0;
 let practiceVoiceMode=false;
 
 /* ── настройки (см. docs/features/2026-05-19-chords-engine-*.md) ── */
 const ENGINE_CFG={
-  WIN:18,
-  STABLE_NEED:18,
+  WIN:5,
+  STABLE_NEED:3,
   MIN_CONF:0.46,
   SILENCE_PEAK_DB:-68,
   CHROMA_BIN_DB:-65,
-  MIN_CHROMA_SUM:0.34,
+  MIN_CHROMA_SUM:1.55,
   ONSET_RATIO:2.5,
-  DISPLAY_HOLD:5,
+  DISPLAY_HOLD:3,
 };
 const ONSET_RATIO=ENGINE_CFG.ONSET_RATIO;
 const DISPLAY_HOLD=ENGINE_CFG.DISPLAY_HOLD;
@@ -245,26 +213,38 @@ let   energyHist=[], onsetCooldown=0;
 
 function post(obj){window.ReactNativeWebView.postMessage(JSON.stringify(obj));}
 
+// Build masks once rather than searching intervals per bin on every frame.
+const templates=[];
+for(let r=0;r<12;r++)for(const [suffix,ivs] of Object.entries(TEMPLATES)){
+  templates.push({name:NOTE[r]+suffix,tones:ivs.map(iv=>(r+iv)%12),bias:SIMPLICITY[suffix]||0});
+}
 function chroma(fft,sr,fftSz){
-  const c=new Float32Array(12);const bHz=sr/fftSz;
-  for(let i=1;i<fft.length;i++){
-    const f=i*bHz;if(f<80||f>2200)continue;
-    const db=fft[i];if(db<CHROMA_BIN_DB)continue;
-    const e=Math.pow(10,db/20);
-    const m=Math.round(12*Math.log2(f/440)+69);
-    const pc=((m%12)+12)%12;c[pc]+=e;
+  const c=new Float32Array(12), bHz=sr/fftSz;
+  // Interpolate spectral peaks so one loud bin cannot vote for adjacent notes.
+  for(let i=Math.max(1,Math.floor(78/bHz));i<Math.min(fft.length-1,2200/bHz);i++){
+    const db=fft[i],lo=fft[i-1],hi=fft[i+1];
+    if(db<CHROMA_BIN_DB||db<=lo||db<hi)continue;
+    const shift=Number.isFinite(lo+hi)?(lo-hi)/(2*(lo-2*db+hi)):0;
+    const f=(i+shift)*bHz;
+    const pc=Math.round(12*Math.log2(f/440)+69)%12;
+    c[pc]+=Math.pow(10,db/20);
   }
-  const mx=Math.max(...c);if(mx>0)for(let i=0;i<12;i++)c[i]/=mx;return c;
+  const mx=Math.max(...c);
+  if(mx>0)for(let i=0;i<12;i++)c[i]/=mx;
+  return c;
 }
 function detectChord(c){
-  let best={name:'?',conf:-Infinity};
-  for(let r=0;r<12;r++){
-    for(const[t,ivs]of Object.entries(TEMPLATES)){
-      let sc=0;
-      for(let i=0;i<12;i++){const ct=ivs.some(iv=>(r+iv)%12===i);sc+=ct?c[i]:-0.55*c[i];}
-      sc+=SIMPLICITY[t]||0;
-      if(sc>best.conf)best={name:NOTE[r].trim()+t,conf:sc};
-    }
+  let best={name:'?',conf:0};
+  const sum=c.reduce((a,b)=>a+b,0);
+  for(const tpl of templates){
+    let inside=0,support=0;
+    for(const pc of tpl.tones){inside+=c[pc];if(c[pc]>=0.14)support++;}
+    if(tpl.tones.length===2){
+      // A fifth without a third. Reject weak overtones of a single note.
+      if(c[tpl.tones[0]]<0.32||c[tpl.tones[1]]<0.32||inside<sum*0.82)continue;
+    }else if(support<3||c[tpl.tones[0]]<0.14||inside<sum*0.58)continue;
+    const score=inside-0.55*(sum-inside)+tpl.bias;
+    if(score>best.conf)best={name:tpl.name,conf:score};
   }
   return best;
 }
@@ -277,20 +257,6 @@ function estimateKey(c){
     if(mn>bs){bs=mn;bk=NOTE[r].trim()+' minor';}
   }
   return bk;
-}
-function chordTonesFromName(name){
-  if(!name||name==='?')return[];
-  const roots=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-  let rootIdx=-1,rlen=1;
-  for(let len=2;len>=1;len--){
-    const c=name.slice(0,len);
-    const i=roots.indexOf(c);
-    if(i>=0){rootIdx=i;rlen=len;break;}
-  }
-  if(rootIdx<0)return[];
-  const suf=name.slice(rlen);
-  const ivs=TEMPLATES[suf]||TEMPLATES[''];
-  return ivs.map(iv=>roots[(rootIdx+iv)%12].trim());
 }
 function pitchHPS(fft,bHz,harmonics){
   const n=fft.length;
@@ -356,100 +322,119 @@ function avgWindow(){
   return avg;
 }
 function emitSegment(chord,durationMs){
-  if(chord!=='?'&&durationMs>400)post({type:'segment',chord,durationMs});
+  if(chord!=='?'&&durationMs>=150)post({type:'segment',chord,durationMs});
 }
 async function start(isVoicePractice){
   if(running)return;running=true;
+  const run=++generation;
   practiceVoiceMode=!!isVoicePractice;
   winBuf=[];energyHist=[];onsetCooldown=0;
-  candidate='?';stableCount=0;prevSegChord='?';segStart=Date.now();
+  candidate='?';stableCount=0;prevSegChord='?';segStart=0;
   lastDisplayChord='?';displayHoldLeft=0;
   try{
     const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    if(run!==generation){st.getTracks().forEach(t=>t.stop());return;}
+    stream=st;
     ctx=new AudioContext();
     if(ctx.state==='suspended') await ctx.resume();
+    if(run!==generation)return;
     analyser=ctx.createAnalyser();
-    analyser.fftSize=8192;analyser.smoothingTimeConstant=0.4; // less pre-smoothing — let onset detection work
+    analyser.fftSize=8192;analyser.smoothingTimeConstant=0.12; // less pre-smoothing — let onset detection work
     src=ctx.createMediaStreamSource(st);src.connect(analyser);
     const fft=new Float32Array(analyser.frequencyBinCount);
     const bHz=ctx.sampleRate/analyser.fftSize;
+    let silent=0, candidateSince=0;
     function loop(){
-      if(!running)return;
+      if(!running||run!==generation)return;
+      timer=setTimeout(loop,32);
       analyser.getFloatFrequencyData(fft);
-      // Skip silence
-      const peak=Math.max(...fft.slice(0,400));
-      if(peak<SILENCE_PEAK_DB){requestAnimationFrame(loop);return;}
-
+      let peak=-Infinity;
+      for(let i=1;i<Math.min(fft.length,Math.ceil(2200/bHz));i++)peak=Math.max(peak,fft[i]);
+      const now=Math.round(ctx.currentTime*1000);
+      if(peak<SILENCE_PEAK_DB){
+        if(++silent===3){
+          emitSegment(prevSegChord,Math.max(0,now-64-segStart));
+          prevSegChord=candidate=lastDisplayChord='?';
+          stableCount=displayHoldLeft=0;winBuf=[];energyHist=[];
+          post({type:'update',chord:'?',confidence:0,key:'',pitchHz:-1});
+        }
+        return;
+      }
+      silent=0;
       const c=chroma(fft,ctx.sampleRate,analyser.fftSize);
 
       // ── Onset detection: energy spike = new chord starting ──
-      const totalE=c.reduce((s,v)=>s+v,0);
+      const totalE=Math.pow(10,peak/20);
       energyHist.push(totalE);
       if(energyHist.length>8)energyHist.shift();
       if(onsetCooldown>0){onsetCooldown--;}
       else if(energyHist.length>=4){
         const prevAvg=energyHist.slice(0,-2).reduce((s,v)=>s+v,0)/(energyHist.length-2);
-        // Energy jumped >2.2× → guitarist just struck a new chord
-        if(totalE>prevAvg*ONSET_RATIO&&prevAvg>0.4){
-          winBuf=winBuf.slice(-3); // flush most of old window, keep tiny tail
+        // A strong attack starts a new analysis window.
+        if(totalE>prevAvg*ONSET_RATIO&&prevAvg>0){
+          winBuf=[];
           stableCount=0;
           candidate='?';
-          onsetCooldown=8; // wait ~400ms before next onset can trigger
+          onsetCooldown=8;
         }
       }
 
       // Maintain rolling window
-      winBuf.push(Array.from(c));
+      winBuf.push(c);
       if(winBuf.length>WIN)winBuf.shift();
       const avg=avgWindow();
       const chromaSum=avg.reduce((s,v)=>s+v,0);
       const chord=detectChord(avg);
       const key=estimateKey(avg);
-      const chordOk=chord.conf>=MIN_CONF&&chromaSum>=MIN_CHROMA_SUM;
-      let chordName=chordOk?chord.name:'?';
-      if(!chordOk&&lastDisplayChord!=='?'&&displayHoldLeft<DISPLAY_HOLD){
-        displayHoldLeft++;
-        chordName=lastDisplayChord;
-      }else{
+      const chordOk=chord.conf>=MIN_CONF&&chromaSum>=(chord.name.endsWith('5')?1.32:MIN_CHROMA_SUM);
+      const next=chordOk?chord.name:'?';
+      if(next!==candidate){candidate=next;candidateSince=now;stableCount=0;}
+      stableCount++;
+      if(chordOk&&stableCount>=STABLE_NEED){
         displayHoldLeft=0;
-        if(chordOk)lastDisplayChord=chord.name;
-      }
-      const notes=chordName!=='?'?chordTonesFromName(chordName):[];
-      const pitchHz=practiceVoiceMode?pitchHPSVoice(fft,bHz,4):pitchHPS(fft,bHz,4);
-
-      post({type:'update',chord:chordName,confidence:chord.conf,key,notes,pitchHz});
-
-      const segOk=chordOk;
-      // ── Stability gate ──
-      if(segOk&&chord.name!=='?'&&chord.name===candidate){
-        stableCount++;
-        if(stableCount===STABLE_NEED&&candidate!==prevSegChord){
-          const now=Date.now();
-          emitSegment(prevSegChord,now-segStart);
+        lastDisplayChord=candidate;
+        if(candidate!==prevSegChord){
+          emitSegment(prevSegChord,candidateSince-segStart);
           prevSegChord=candidate;
-          segStart=now;
+          segStart=candidateSince;
         }
-      } else {
-        if(!segOk||chord.name!==candidate){candidate=segOk?chord.name:'?';stableCount=0;}
+      }else if(!chordOk&&++displayHoldLeft>=DISPLAY_HOLD){
+        emitSegment(prevSegChord,candidateSince-segStart);
+        prevSegChord=lastDisplayChord='?';
       }
-      requestAnimationFrame(loop);
+      const pitchHz=practiceVoiceMode?pitchHPSVoice(fft,bHz,4):pitchHPS(fft,bHz,4);
+      post({type:'update',chord:lastDisplayChord,confidence:chord.conf,key,pitchHz});
     }
     loop();
     post({type:'ready'});
   }catch(e){
+    if(run!==generation)return;
+    stop();
     post({type:'error',msg:e.message});
   }
 }
 function stop(){
-  running=false;
+  if(!running)return;
+  generation++;clearTimeout(timer);running=false;
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;
   practiceVoiceMode=false;
   // Emit final segment
-  emitSegment(prevSegChord,Date.now()-segStart);
+  if(ctx)emitSegment(prevSegChord,Math.round(ctx.currentTime*1000)-segStart);
   try{if(src)src.disconnect();if(ctx)ctx.close();}catch{}
   winBuf=[];
 }
-document.addEventListener('message',e=>{try{const m=JSON.parse(e.data);if(m.cmd==='start')start(false);else if(m.cmd==='startPracticeVoice')start(true);else if(m.cmd==='stop')stop();}catch{}});
-window.addEventListener('message',e=>{try{const m=JSON.parse(e.data);if(m.cmd==='start')start(false);else if(m.cmd==='startPracticeVoice')start(true);else if(m.cmd==='stop')stop();}catch{}});
+function command(e){
+  try{
+    const m=JSON.parse(e.data);
+    if(m.cmd==='start')start(false);
+    else if(m.cmd==='startPracticeVoice')start(true);
+    else if(m.cmd==='stop')stop();
+  }catch{}
+}
+document.addEventListener('message',command);
+window.addEventListener('message',command);
+window.addEventListener('pagehide',stop);
 </script></body></html>`;
 
 const RECORDINGS_DIR = (FileSystem.documentDirectory ?? '') + 'recordings/';
@@ -488,7 +473,7 @@ function ChordDiagram({ name, diagramId, size = 'md' }: { name: string; diagramI
   const bStart = barre != null ? (barreFromString ?? 0) : 0;
   const fNums = frets.filter(f => f > 0);
   const minF  = fNums.length ? Math.min(...fNums) : 1;
-  const base  = barre != null ? barre : (minF > 3 ? minF - 1 : 1);
+  const base = barre ?? Math.max(1, minF > 3 ? minF - 1 : 1, Math.max(0, ...fNums) - NF + 1);
   const showNum = base > 1;
   const gx = (si: number) => PL + si * G;
   const gy = (fi: number) => PT + fi * FH;
@@ -565,7 +550,7 @@ function ChordDiagram({ name, diagramId, size = 'md' }: { name: string; diagramI
 // Handles: [Am]text  (Am)text  [Am] text  (Am) text
 function normalizeLine(raw: string): string {
   // (Am)text or (Hm7/5-) text → [Am]text
-  return raw.replace(/\(([A-H][^)]{0,10})\)\s*/g, (full, inner: string) => {
+  return raw.replace(/\(([A-HС][^)]{0,10})\)\s*/gi, (full, inner: string) => {
     const hit = findNextBracketChord(`[${inner}]`);
     return hit ? `[${hit.chord}]` : full;
   });
@@ -795,19 +780,23 @@ const ChordLyricsLine = React.memo(function ChordLyricsLine({
 });
 
 type Mode = 'live' | 'practice' | 'identify';
-const CHORDS_DEV_BUILD = 'search-scroll-2026-05-24b';
+type PracticePage =
+  | { kind: 'library' }
+  | { kind: 'loading'; song: SongEntry; online: boolean; progress: OnDemandAutoProgress | null }
+  | { kind: 'song' };
 
 export default function ChordsScreen() {
   const insets = useSafeAreaInsets();
+  const topSafe = Math.max(
+    insets.top,
+    Platform.OS === 'android' ? (RNStatusBar.currentHeight ?? 0) : 0,
+  );
   const { height: windowH, width: windowW } = useWindowDimensions();
   const { t } = useLocale();
   const { tabBarHidden, setTabBarHidden } = useTabBarVisibility();
 
-  const [showPracticePanel, setShowPracticePanel] = useState(true);
-  /** Высота док-бара Мик+REC (для padding у текста; док зафиксирован снизу области практики) */
-  const [practiceDockHeight, setPracticeDockHeight] = useState(56);
-  /** Док LIVE (СТАРТ / В практику) — та же схема, что у практики: список аккордов на flex:1 */
-  const [liveDockHeight, setLiveDockHeight] = useState(56);
+  const [showTextTools, setShowTextTools] = useState(false);
+  const [showPracticePanel, setShowPracticePanel] = useState(false);
   /** Fretboard diagram vs voice chart can be toggled independently */
   const [showPracticeFretboard, setShowPracticeFretboard] = useState(true);
   const [showPracticePitchGraph, setShowPracticePitchGraph] = useState(true);
@@ -868,16 +857,20 @@ export default function ChordsScreen() {
   /* ── Practice recording ── */
   const [isPracticeRec, setIsPracticeRec] = useState(false);
   const [practiceRecDur, setPracticeRecDur] = useState(0);
+  const practiceRequest = useRef(0);
+  const [practicePreparing, setPracticePreparing] = useState(false);
   const practiceRecRef = useRef<Audio.Recording | null>(null);
   const practiceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   /* ── Practice chord progression ── */
-  const [practiceInput, setPracticeInput]     = useState('');
   const [practiceChords, setPracticeChords]   = useState<string[]>([]);
   const [practiceChordIdx, setPracticeChordIdx] = useState(0);
   const [practiceSong, setPracticeSong]       = useState<SongEntry | null>(null);
-  const [chordFetchLoading, setChordFetchLoading] = useState(false);
-  const [chordFetchProgress, setChordFetchProgress] = useState<OnDemandAutoProgress | null>(null);
+  const [practicePage, setPracticePage] = useState<PracticePage>({ kind: 'library' });
+  const showLibrary = mode === 'practice' && practicePage.kind === 'library';
+  const showPractice = mode === 'practice' && practicePage.kind === 'song';
+  const songRequest = useRef(0);
+  const identifyRequest = useRef(0);
   const [onDemandAttribution, setOnDemandAttribution] = useState<ProviderAttribution | null>(null);
 
   /* ── Lyrics in practice ── */
@@ -888,15 +881,11 @@ export default function ChordsScreen() {
   const practiceLyricsDisplay = useMemo(() => {
     const t = practiceLyrics.trim();
     if (!t) return '';
-    let base = '';
-    if (practiceSong) {
-      const entry = { ...practiceSong, lyrics: t };
-      const verified = resolveLyricsText(entry);
-      if (verified) base = verified;
-      else if (hasVerifiedPracticeLyrics(entry)) base = t;
-    }
-    if (!base) return '';
-    return practiceTranspose ? transposeChordProText(base, practiceTranspose) : base;
+    // Edits are explicit user input, including a free-form LIVE practice session.
+    const base = (practiceSong && resolveLyricsText({ ...practiceSong, lyrics: t })) || t;
+    // Hide ChordPro headers only in the reader, preserving the original in the editor.
+    const body = base.replace(/^\s*\{(?:title|t|artist|subtitle|st)\s*:[^}\n]*\}\s*$/gim, '').trim();
+    return practiceTranspose ? transposeChordProText(body, practiceTranspose) : body;
   }, [practiceLyrics, practiceSong, practiceTranspose]);
 
   const displayPracticeChords = useMemo(
@@ -907,8 +896,6 @@ export default function ChordsScreen() {
     [practiceChords, practiceTranspose],
   );
   const [practiceContentHint, setPracticeContentHint] = useState<string | null>(null);
-  const [practiceFetchHint, setPracticeFetchHint] = useState<string | null>(null);
-  const [autoChordFetchDone, setAutoChordFetchDone] = useState(false);
   const [catalogUpgradeToast, setCatalogUpgradeToast] = useState<string | null>(null);
   const [lyricsEditMode, setLyricsEditMode] = useState(false);
   /* ── Measured lyrics column height (auto-scroll + flex layout) ── */
@@ -920,7 +907,7 @@ export default function ChordsScreen() {
   const [practiceClickOn, setPracticeClickOn] = useState(false);
   const practiceLyricsZoomRef             = useRef(1);
   const lyricsPinchOriginRef              = useRef(1);
-  const lyricsScrollRef                   = useRef<GestureScrollView>(null);
+  const lyricsScrollRef                   = useRef<React.ComponentRef<typeof GestureScrollView>>(null);
   const autoScrollActiveRef               = useRef(false);
   const autoScrollFrameRef                = useRef<number | null>(null);
   const autoScrollLastTsRef               = useRef(0);
@@ -1094,28 +1081,10 @@ export default function ChordsScreen() {
     lyricsScrollRef.current?.scrollTo({ y: 0, animated: false });
   }, [practiceSong?.id, stopAutoScroll]);
 
-  const lyricsImmersiveRef = useRef(false);
-  const immersiveLyrics =
-    mode === 'practice' && practiceLyrics.trim().length > 0 && !lyricsEditMode;
-
+  const immersiveLyrics = showPractice && !!practiceLyricsDisplay && !lyricsEditMode;
   useEffect(() => {
-    if (mode !== 'practice') {
-      if (lyricsImmersiveRef.current) {
-        lyricsImmersiveRef.current = false;
-        setTabBarHidden(false);
-      }
-      return;
-    }
-    if (immersiveLyrics && !lyricsImmersiveRef.current) {
-      lyricsImmersiveRef.current = true;
-      setTabBarHidden(true);
-      setShowPracticePanel(false);
-    }
-    if (!immersiveLyrics && lyricsImmersiveRef.current) {
-      lyricsImmersiveRef.current = false;
-      setTabBarHidden(false);
-    }
-  }, [mode, immersiveLyrics, setTabBarHidden]);
+    if (!immersiveLyrics) setTabBarHidden(false);
+  }, [immersiveLyrics, setTabBarHidden]);
 
   const [liveError, setLiveError] = useState<string | null>(null);
   const wvReadyRef = useRef(false);
@@ -1148,17 +1117,19 @@ export default function ChordsScreen() {
   const [metadataSyncProgress, setMetadataSyncProgress] = useState<MetadataSyncProgress | null>(null);
   const allSongsRef = useRef<SongEntry[]>([]);
 
-  const wvRef    = useRef<WebView>(null);
+  const wvRef    = useRef<WebView<object>>(null);
   const recRef   = useRef<Audio.Recording | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const scrollRef = useRef<ScrollView>(null);
+
 
   useFocusEffect(useCallback(() => {
     return () => {
       stopMetronomeClick();
       setPracticeClickOn(false);
       stopLive();
-      stopRec();
+      stopAutoScroll();
+      cancelSongRequest();
+      cancelIdentify();
       stopPracticeRec();
       setPitchActive(false);
       setVoiceHistory([]);
@@ -1167,7 +1138,6 @@ export default function ChordsScreen() {
       practiceSmoothedFreqRef.current = null;
       lastVoiceChartPtMsRef.current = 0;
       setTabBarHidden(false);
-      lyricsImmersiveRef.current = false;
     };
   }, [setTabBarHidden]));
 
@@ -1178,6 +1148,10 @@ export default function ChordsScreen() {
   }
 
   function startLive() {
+    if (captureInProgress()) {
+      setLiveError('Микрофон занят записью. Завершите её перед запуском LIVE.');
+      return;
+    }
     setLiveActive(true);
     setLiveError(null);
     setChord('—'); setKey(''); setNotes([]);
@@ -1216,7 +1190,7 @@ export default function ChordsScreen() {
         }
       } else if (msg.type === 'segment') {
         // Stable chord segment detected by the engine
-        if (msg.chord && msg.chord !== '?' && msg.durationMs > 400) {
+        if (msg.chord && msg.chord !== '?' && msg.durationMs >= 150) {
           setSegments(prev => [...prev, { chord: msg.chord, durationMs: msg.durationMs }]);
           // Advance through lyric chords — find next matching chord and scroll to it
           const chordList = lyricChordListRef.current;
@@ -1227,8 +1201,7 @@ export default function ChordsScreen() {
             const detected = msg.chord as string;
             for (let i = lookFrom; i < lookTo; i++) {
               const lc = chordList[i];
-              // Exact match OR prefix match (e.g. detected "Am7" matches lyric "Am")
-              if (detected === lc.chord || detected.startsWith(lc.chord) || lc.chord.startsWith(detected)) {
+              if (matchesPracticeChord(detected, lc.chord)) {
                 activeLyricIdxRef.current = i;
                 setActiveLyricIdx(i);
                 if (
@@ -1248,7 +1221,7 @@ export default function ChordsScreen() {
         setChord(msg.chord);
         setConfidence(msg.confidence);
         setKey(msg.key);
-        setNotes(msg.notes ?? []);
+        setNotes(parseChordTones(msg.chord));
         if (msg.pitchHz > 0) {
           const midi = Math.round(12 * Math.log2(msg.pitchHz / 440) + 69);
           const noteIdx = ((midi % 12) + 12) % 12;
@@ -1273,7 +1246,9 @@ export default function ChordsScreen() {
               cents: rawInfo.cents,
             });
             practicePitchFrameRingRef.current = pushPitchFrameRing(practicePitchFrameRingRef.current, frame);
-            setVoicePitchFrames(practicePitchFrameRingRef.current);
+            if (now - lastVoiceChartPtMsRef.current >= 100) {
+              setVoicePitchFrames(practicePitchFrameRingRef.current);
+            }
             setVoiceHistory(hprev => {
               const result = appendVoicedChartPoint(hprev, {
                 chartFreq: freq,
@@ -1312,24 +1287,32 @@ export default function ChordsScreen() {
 
   /* ── Practice recording ── */
   async function startPracticeRec() {
+    if (practicePreparing || practiceRecRef.current) return;
+    const request = ++practiceRequest.current;
+    const current = () => request === practiceRequest.current;
+    setPracticePreparing(true);
     try {
+      if (pitchActive) stopPitchDetection();
       const perm = await Audio.requestPermissionsAsync();
+      if (!current()) return;
       if (perm.status !== 'granted') { Alert.alert('Нет доступа к микрофону'); return; }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const rec = new Audio.Recording();
-      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
-      await rec.startAsync();
+      if (!await rec.captureAsync(buildRecordingOptions(DEFAULT_QUALITY), { current })) return;
       practiceRecRef.current = rec;
       setIsPracticeRec(true);
       setPracticeRecDur(0);
-      let s = 0;
-      practiceTimerRef.current = setInterval(() => { s++; setPracticeRecDur(s); }, 1000);
+      let seconds = 0;
+      practiceTimerRef.current = setInterval(() => setPracticeRecDur(++seconds), 1000);
     } catch (e) {
-      Alert.alert('Ошибка записи', String(e));
+      if (current()) Alert.alert('Ошибка записи', String(e));
+    } finally {
+      if (current()) setPracticePreparing(false);
     }
   }
 
   async function stopPracticeRec() {
+    practiceRequest.current++;
+    setPracticePreparing(false);
     if (practiceTimerRef.current) clearInterval(practiceTimerRef.current);
     setIsPracticeRec(false);
     const rec = practiceRecRef.current;
@@ -1338,15 +1321,18 @@ export default function ChordsScreen() {
     try {
       await rec.stopAndUnloadAsync();
       const uri = rec.getURI();
-      if (!uri) return;
+      if (!uri) throw new Error('Нет файла записи');
+      const fresh = await assertFreshRecordingFile(uri);
+      if (!fresh.ok) throw new Error(fresh.reason);
       const name = `practice_${Date.now()}.m4a`;
       const dest = RECORDINGS_DIR + name;
       await FileSystem.makeDirectoryAsync(RECORDINGS_DIR, { intermediates: true });
-      await FileSystem.copyAsync({ from: uri, to: dest });
+      await FileSystem.moveAsync({ from: fresh.uri, to: dest });
       Alert.alert('Записано!', `Сохранено: ${name}`);
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
     } catch (e) {
       Alert.alert('Ошибка сохранения', String(e));
+    } finally {
+      await Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {});
     }
   }
 
@@ -1391,115 +1377,115 @@ export default function ChordsScreen() {
     );
   }
 
-  async function startIdentify() {
-    if (isRecognizing) return;
-    setSongResult(null);
-    clearIdentifyHints();
-    try {
-      const perm = await Audio.requestPermissionsAsync();
-      if (perm.status !== 'granted') { Alert.alert('Нет доступа к микрофону'); return; }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
-      const rec = new Audio.Recording();
-      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
-      await rec.startAsync();
-      recRef.current = rec;
-      setIsRecognizing(true); setRecSecs(0);
-      let s = 0;
-      timerRef.current = setInterval(() => {
-        s++; setRecSecs(s);
-        if (s >= 10) { if (timerRef.current) clearInterval(timerRef.current); finishIdentify(rec); }
-      }, 1000);
-    } catch (e) {
-      Alert.alert('Ошибка записи', String(e));
-      setIsRecognizing(false);
-    }
-  }
-
-  async function stopRec() {
+  function cancelIdentify() {
+    identifyRequest.current++;
     if (timerRef.current) clearInterval(timerRef.current);
-    if (recRef.current) {
-      try { await recRef.current.stopAndUnloadAsync(); } catch {}
-      recRef.current = null;
-    }
-  }
-
-  async function finishIdentify(rec: Audio.Recording) {
-    const secs = recSecs;
-    try {
-      await rec.stopAndUnloadAsync(); recRef.current = null;
-      const uri = rec.getURI();
-      if (!uri) throw new Error('No recording URI');
-      const outcome = await localSongRecognizer.recognizeFromRecording(uri, {
-        durationSec: secs || 10,
-        source: 'mic',
-      });
-      await handleIdentifyOutcome(outcome);
-    } catch (e) { Alert.alert('Ошибка записи', String(e)); }
-    setIsRecognizing(false); setRecSecs(0);
-    try { await Audio.setAudioModeAsync({ allowsRecordingIOS: false }); } catch {}
-  }
-
-  async function fetchLyrics(artist: string, title: string) {
-    setLyricsLoading(true);
-    const { text, source } = await fetchLyricsForTrack(artist, title);
-    if (text) {
-      setLyrics(text);
-      setLyricsSource(source);
-    }
+    const rec = recRef.current;
+    recRef.current = null;
+    if (rec) void rec.stopAndUnloadAsync().catch(() => {}).finally(() =>
+      Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {}));
+    setIsRecognizing(false);
+    setRecSecs(0);
+    setFileLoading(false);
+    setYtLoading(false);
     setLyricsLoading(false);
   }
 
-  async function loadSongForPractice(song: SongEntry): Promise<SongEntry> {
-    await initSongLibrary();
-    const fromDb = await getSongById(song.id);
-    return resolveSongEntry(fromDb ?? song);
+  async function startIdentify() {
+    if (isRecognizing) return;
+    clearIdentifyResult();
+    const request = identifyRequest.current;
+    setIsRecognizing(true);
+    try {
+      const perm = await Audio.requestPermissionsAsync();
+      if (request !== identifyRequest.current) return;
+      if (perm.status !== 'granted') throw new Error('Нет доступа к микрофону');
+      const rec = new Audio.Recording();
+      if (!await rec.captureAsync(buildRecordingOptions(DEFAULT_QUALITY), {
+        current: () => request === identifyRequest.current,
+      })) return;
+      recRef.current = rec;
+      let seconds = 0;
+      timerRef.current = setInterval(() => {
+        if (request !== identifyRequest.current) return;
+        setRecSecs(++seconds);
+        if (seconds >= 10) {
+          if (timerRef.current) clearInterval(timerRef.current);
+          void finishIdentify(rec, request);
+        }
+      }, 1000);
+    } catch (e) {
+      if (request !== identifyRequest.current) return;
+      Alert.alert('Ошибка записи', String(e));
+      cancelIdentify();
+    }
   }
 
-  async function applyFromLibrarySong(song: SongEntry, provider?: ProviderId) {
-    const persisted = await ensureSongInUserLibrary(song, provider);
-    if (persisted.id !== song.id) await reloadLibrary();
-    const full = await loadSongForPractice(persisted);
-    await applyIdentifyResult(
-      { artist: full.artist, title: full.title },
-      full,
-    );
+  async function finishIdentify(rec: Audio.Recording, request: number) {
+    recRef.current = null;
+    try {
+      await rec.stopAndUnloadAsync();
+      if (request !== identifyRequest.current) return;
+      try { await Audio.setAudioModeAsync({ allowsRecordingIOS: false }); } catch {}
+      if (request !== identifyRequest.current) return;
+      const uri = rec.getURI();
+      if (!uri) throw new Error('Нет файла записи');
+      const outcome = await localSongRecognizer.recognizeFromRecording(uri, {
+        durationSec: 10,
+        source: 'mic',
+      });
+      if (request === identifyRequest.current) await handleIdentifyOutcome(outcome);
+    } catch (e) {
+      if (request === identifyRequest.current) Alert.alert('Ошибка записи', String(e));
+    } finally {
+      if (request === identifyRequest.current) {
+        setIsRecognizing(false);
+        setRecSecs(0);
+      }
+    }
+  }
+
+  async function loadSongForPractice(song: SongEntry): Promise<SongEntry> {
+    // The list contains index rows. Never upsert one over the full sheet.
+    return resolveSongEntry((await getSongById(song.id)) ?? song);
+  }
+
+  async function applyFromLibrarySong(song: SongEntry) {
+    await applyIdentifyResult({ artist: song.artist, title: song.title }, song);
   }
 
   async function applyIdentifyResult(r: IdentifyTrackResult, catalogMatch?: SongEntry | null) {
+    Keyboard.dismiss();
+    const request = ++identifyRequest.current;
+    const matchRaw = catalogMatch ?? findBestSongMatch(r.artist, r.title, allSongsRef.current);
     setSongResult(r);
+    setIsRecognizing(false);
+    setFileLoading(false);
+    setYtLoading(false);
     setLyrics(null);
     setLyricsSource(null);
-
-    const matchRaw = catalogMatch ?? findBestSongMatch(r.artist, r.title, allSongsRef.current);
-    const match = matchRaw ? resolveSongEntry(matchRaw) : null;
-    setLibraryMatch(match);
-
-    if (match) {
-      setPracticeInput(match.chords);
-      parsePracticeInput(match.chords);
-      const libLyrics = resolveLyricsText(match);
-      if (libLyrics && hasVerifiedPracticeLyrics(match)) {
-        setLyrics(libLyrics);
+    setLibraryMatch(matchRaw);
+    setLyricsLoading(true);
+    try {
+      const match = matchRaw ? await loadSongForPractice(matchRaw) : null;
+      if (request !== identifyRequest.current) return;
+      setLibraryMatch(match);
+      if (match && hasVerifiedPracticeLyrics(match)) {
+        setLyrics(resolveLyricsText(match) ?? null);
         setLyricsSource('library');
+      } else if (!match || !needsOnDemandChordFetch(match)) {
+        const { text, source } = await fetchLyricsForTrack(r.artist, r.title);
+        if (request !== identifyRequest.current) return;
+        if (text) {
+          setLyrics(text);
+          setLyricsSource(source);
+        }
       }
+    } catch (e) {
+      if (__DEV__) console.warn('[RecoTune] identify lyrics', e);
+    } finally {
+      if (request === identifyRequest.current) setLyricsLoading(false);
     }
-
-    const skipRemoteLyrics = match && needsOnDemandChordFetch(match);
-    if (!skipRemoteLyrics) {
-      setLyricsLoading(true);
-      const { text, source } = await fetchLyricsForTrack(r.artist, r.title);
-      const libText = match && hasVerifiedPracticeLyrics(match) ? resolveLyricsText(match) : undefined;
-      if (text && !libText) {
-        setLyrics(text);
-        setLyricsSource(source);
-      }
-      setLyricsLoading(false);
-    }
-    setTimeout(() => scrollRef.current?.scrollTo({ y: 0, animated: true }), 200);
-  }
-
-  function setResultAndFetch(r: IdentifyTrackResult) {
-    void applyIdentifyResult(r);
   }
 
   async function retryMetadataCatalog() {
@@ -1526,15 +1512,12 @@ export default function ChordsScreen() {
   }
 
   function openIdentifyInPractice() {
-    if (libraryMatch) {
-      pickSong(libraryMatch);
-      switchMode('practice');
-      return;
-    }
-    switchMode('practice');
+    if (libraryMatch) void pickSong(libraryMatch);
+    else openPracticeLibrary(songResult?.title);
   }
 
   function clearIdentifyResult() {
+    cancelIdentify();
     setSongResult(null);
     setLyrics(null);
     setLibraryMatch(null);
@@ -1543,23 +1526,31 @@ export default function ChordsScreen() {
   }
 
   async function pickFileAndIdentify() {
+    clearIdentifyResult();
+    const request = identifyRequest.current;
     try {
       const result = await DocumentPicker.getDocumentAsync({ type: ['audio/*'], copyToCacheDirectory: true });
-      if (result.canceled) return;
-      setFileLoading(true); setSongResult(null);
+      if (result.canceled || request !== identifyRequest.current) return;
+      setFileLoading(true);
       const uri = result.assets[0].uri;
       const outcome = await localSongRecognizer.recognizeFromRecording(uri, {
         durationSec: 0,
         source: 'file',
       });
-      await handleIdentifyOutcome(outcome, { savedTitle: 'Файл сохранён' });
-    } catch (e) { Alert.alert('Ошибка', String(e)); }
-    setFileLoading(false);
+      if (request === identifyRequest.current) await handleIdentifyOutcome(outcome, { savedTitle: 'Файл сохранён' });
+    } catch (e) {
+      if (request === identifyRequest.current) Alert.alert('Ошибка', String(e));
+    } finally {
+      if (request === identifyRequest.current) setFileLoading(false);
+    }
   }
 
   async function handleYouTube() {
     const url = ytUrl.trim();
     if (!url) return;
+    Keyboard.dismiss();
+    clearIdentifyResult();
+    const request = identifyRequest.current;
     setYtLoading(true);
     try {
       const match = url.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([a-zA-Z0-9_-]{11})/);
@@ -1568,23 +1559,25 @@ export default function ChordsScreen() {
       const oembed = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`);
       if (!oembed.ok) throw new Error('Видео не найдено');
       const info   = await oembed.json();
-      setResultAndFetch({ title: info.title, artist: (info.author_name as string).replace(/\s*-\s*Topic$/, '') });
-    } catch (e) { Alert.alert('Ошибка YouTube', String(e)); }
-    setYtLoading(false);
+      if (request === identifyRequest.current) void applyIdentifyResult({ title: info.title, artist: (info.author_name as string).replace(/\s*-\s*Topic$/, '') });
+    } catch (e) {
+      if (request === identifyRequest.current) Alert.alert('Ошибка YouTube', String(e));
+    } finally {
+      if (request === identifyRequest.current) setYtLoading(false);
+    }
   }
 
   function handleManualSearch() {
     const a = manualArtist.trim(), t = manualTitle.trim();
     if (!a && !t) return;
-    setResultAndFetch({ artist: a || 'Unknown', title: t || 'Unknown' });
+    void applyIdentifyResult({ artist: a || 'Unknown', title: t || 'Unknown' });
   }
 
   /* ── Song library ── */
-  const [showLibrary, setShowLibrary]         = useState(false);
   const [showInstrumentModal, setShowInstrumentModal] = useState(false);
   const [showBasicChordsModal, setShowBasicChordsModal] = useState(false);
   const [libSearch, setLibSearch]             = useState('');
-  const [libProviderMeta, setLibProviderMeta] = useState<Map<string, ProviderId>>(new Map());
+
   const [showProviderSettings, setShowProviderSettings] = useState(false);
   const [chordFetchProbeStatus, setChordFetchProbeStatus] = useState<string | null>(null);
   const [chordFetchProbeBusy, setChordFetchProbeBusy] = useState(false);
@@ -1595,11 +1588,10 @@ export default function ChordsScreen() {
   const [libFullTabsOnly, setLibFullTabsOnly] = useState(false);
   const [libBrowse, setLibBrowse]             = useState<LibBrowseMode>('artists');
   const [libArtistFilter, setLibArtistFilter] = useState<string | null>(null);
-  /** null = not probed yet; dev-only empty-search hint when false */
-  const [libChordProxyReachable, setLibChordProxyReachable] = useState<boolean | null>(null);
-
   /* ── Song library (SQLite) ── */
-  const [librarySongs, setLibrarySongs]       = useState<SongEntry[]>(() => listOfflineCatalogSongs());
+  const [librarySongs, setLibrarySongs]       = useState<SongEntry[]>([]);
+  const [catalogSyncPct, setCatalogSyncPct]   = useState<number | null>(null);
+  const [catalogArtists, setCatalogArtists]   = useState<CatalogArtist[] | null>(null);
   const catalogReadyRef = useRef(false);
   const [libraryInitError, setLibraryInitError] = useState<string | null>(null);
   const [userSongCount, setUserSongCount]     = useState(0);
@@ -1614,6 +1606,21 @@ export default function ChordsScreen() {
   async function reloadLibrary() {
     try {
       setLibraryInitError(null);
+      if (!catalogReadyRef.current) {
+        setCatalogSyncPct(0);
+        const catalog = await prepareOfflineCatalog(p => {
+          setCatalogSyncPct(Math.round((100 * p.done) / Math.max(1, p.total)));
+          const artists = peekCatalogArtists();
+          if (artists && artists.length > 0) {
+            setCatalogArtists(prev => (prev && prev.length === artists.length ? prev : artists));
+          }
+        });
+        if (catalog.length > 0) {
+          setLibrarySongs(catalog);
+          catalogReadyRef.current = true;
+        }
+        setCatalogSyncPct(null);
+      }
       const upgrade = await initSongLibrary();
       if (upgrade.upgraded) {
         const msg = `Каталог обновлён: ${upgrade.fullChordCount} с полными аккордами (из ${upgrade.totalBuiltin})`;
@@ -1645,11 +1652,13 @@ export default function ChordsScreen() {
         });
       }
       catalogReadyRef.current = songs.length > 0;
+      setCatalogSyncPct(null);
       if (__DEV__) {
         console.log(`[RecoTune] song library: ${songs.length} songs (${userSongs.length} user), metadata: ${metaN}`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ошибка инициализации БД';
+      setCatalogSyncPct(null);
       setLibraryInitError(msg);
       if (__DEV__) console.warn('[RecoTune] reloadLibrary failed', err);
     }
@@ -1657,16 +1666,11 @@ export default function ChordsScreen() {
 
   useFocusEffect(useCallback(() => {
     if (catalogReadyRef.current) return;
-    void reloadLibrary();
+    const timer = setTimeout(() => {
+      void reloadLibrary();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []));
-
-  const didInitialLibraryOpenRef = useRef(false);
-  useEffect(() => {
-    if (!didInitialLibraryOpenRef.current && !practiceSong) {
-      didInitialLibraryOpenRef.current = true;
-      setShowLibrary(true);
-    }
-  }, [practiceSong]);
 
   const allSongs = librarySongs;
   useEffect(() => { allSongsRef.current = allSongs; }, [allSongs]);
@@ -1678,21 +1682,24 @@ export default function ChordsScreen() {
       await ensureAutoChordProxySettings();
       const s = await getProviderSettings();
       if (!cancelled) setProviderSettings(s);
-      if (typeof __DEV__ !== 'undefined' && __DEV__) {
-        const probe = await probeRemoteChordSearch(2500);
-        if (!cancelled) setLibChordProxyReachable(probe.reachable);
-      }
     })();
     return () => {
       cancelled = true;
     };
   }, [showLibrary]);
 
+  const search = useLibrarySearch(
+    showLibrary && !showProviderSettings && !libFavOnly && !libFullTabsOnly ? libSearch : '',
+    providerSettings,
+  );
   const libSongList = useMemo(() => {
     const q = libSearch.trim();
     let list: SongEntry[];
     if (q) {
-      list = filterSongsQuick(allSongs, q);
+      const artist = libArtistFilter ? artistCatalogKey(libArtistFilter) : null;
+      const include = (song: SongEntry) =>
+        (!libFavOnly || favorites.has(song.id)) && (!libFullTabsOnly || hasCatalogTab(song)) && (!artist || artistCatalogKey(song.artist) === artist);
+      return searchLibrary(q, allSongs, search.songs, search.titles, include);
     } else if (libFavOnly) {
       list = librarySongs.filter(s => favorites.has(s.id));
     } else {
@@ -1703,7 +1710,7 @@ export default function ChordsScreen() {
       const key = artistCatalogKey(libArtistFilter);
       list = list.filter(s => artistCatalogKey(s.artist) === key);
     }
-    if (list.length > 1) {
+    if (!q && list.length > 1 && list.length <= 400) {
       list = [...list].sort(
         (a, b) => compareCatalogLabel(a.artist, b.artist) || compareCatalogLabel(a.title, b.title),
       );
@@ -1711,6 +1718,8 @@ export default function ChordsScreen() {
     return list;
   }, [
     libSearch,
+    search.songs,
+    search.titles,
     libFavOnly,
     libFullTabsOnly,
     libArtistFilter,
@@ -1723,6 +1732,12 @@ export default function ChordsScreen() {
 
   const libArtistRows = useMemo(() => {
     if (!showArtistIndex) return [];
+    if (catalogArtists && catalogArtists.length > 0 && !libFavOnly && !libFullTabsOnly &&
+      libSongList.length === catalogArtists.reduce((sum, a) => sum + a.count, 0)) {
+      return catalogArtists
+        .map(a => ({ name: a.name, count: a.count, tabCount: a.tabCount }))
+        .sort((a, b) => compareCatalogLabel(a.name, b.name));
+    }
     const map = new Map<string, { name: string; count: number; tabCount: number }>();
     for (const s of libSongList) {
       const name = artistCatalogLabel(s.artist);
@@ -1734,7 +1749,7 @@ export default function ChordsScreen() {
       map.set(key, prev);
     }
     return [...map.values()].sort((a, b) => compareCatalogLabel(a.name, b.name));
-  }, [showArtistIndex, libSongList]);
+  }, [showArtistIndex, libSongList, catalogArtists, libFavOnly, libFullTabsOnly]);
 
   const libListRows: LibListRow[] = useMemo(
     () => showArtistIndex
@@ -1755,14 +1770,10 @@ export default function ChordsScreen() {
       return `${libSongList.length} найдено`;
     }
     if (showArtistIndex) return `${libArtistRows.length} исполнителей`;
-    if (libArtistFilter) return `${libSongList.length} · ${libArtistFilter}`;
+    if (libArtistFilter) return libSongList.length + ' песен';
     if (libFavOnly) return `${libSongList.length} избранных`;
     return `${libSongList.length} из ${allSongs.length}`;
   })();
-
-  function providerForSong(item: SongEntry): ProviderId {
-    return libProviderMeta.get(item.id) ?? (item.id.startsWith('custom_') ? 'user' : 'builtin');
-  }
 
   async function openProviderSettings() {
     await ensureAutoChordProxySettings();
@@ -1778,131 +1789,32 @@ export default function ChordsScreen() {
   }
 
   function chordFetchProgressLabel(progress: OnDemandAutoProgress | null): string {
-    if (!progress) return '';
-    if (progress.source === 'pesni_ru') {
-      return PESNI_FETCH_STAGE_LABEL[progress.stage] ?? '';
-    }
-    return CHORD_FETCH_STAGE_LABEL[progress.stage] ?? '';
+    if (!progress) return 'Ищем аккорды в интернете…';
+    const sources = { pesni_ru: 'Pesni.ru', amdm: 'AmDm', ultimate_guitar: 'Ultimate Guitar', github: 'GitHub' };
+    const label = progress.source === 'pesni_ru'
+      ? PESNI_FETCH_STAGE_LABEL[progress.stage]
+      : CHORD_FETCH_STAGE_LABEL[progress.stage];
+    return progress.source === 'pesni_ru' ? label : sources[progress.source] + ' · ' + label;
   }
 
   function chordFetchErrorHint(e: unknown): string {
     if (e instanceof ChordFetchError) {
-      const msg = e.message.trim();
-      if (msg.length > 0 && msg.length <= 120) return msg;
-      if (msg === 'Не найдено') return msg;
+      if (/слишком много запросов|нет связи|время ожидания/i.test(e.message)) return e.message;
+      return 'Не удалось получить текст с аккордами. Попробуйте другую версию песни или добавьте свой подбор.';
     }
-    return 'Не найдено';
+    return 'Проверьте подключение и повторите поиск или добавьте текст вручную.';
   }
 
   function librarySearchEmptyHint(): string {
-    if (typeof __DEV__ !== 'undefined' && __DEV__) {
-      const proxy = effectiveChordFetchUrl(providerSettings);
-      if (proxy && libChordProxyReachable === false) {
-        return 'В офлайн-каталоге нет совпадений. Запустите npm start на ПК (:8787 табы, :8788 stems).';
-      }
-      if (!proxy) {
-        return 'В офлайн-каталоге нет совпадений. Для AmDm/UG: npm start на ПК (:8787).';
-      }
-    }
+    if (search.pending) return 'Ищем в интернете…';
+    if (libFavOnly || libFullTabsOnly || libArtistFilter) return 'Совпадений нет. Попробуйте снять фильтры.';
+    if (search.failed) return 'В доступных источниках совпадений нет. Часть сайтов не отвечает.';
+    if (libSearch.trim().length < 2) return 'Введите хотя бы два символа для поиска в интернете.';
     return 'Ничего не найдено. Проверьте написание.';
   }
 
   function libraryFavoritesEmptyHint(): string {
     return 'В избранном пусто. Введите название в поиске и нажмите ⭐ у песни — или снимите фильтр «Избранное», чтобы увидеть весь каталог.';
-  }
-
-  async function enrichSongForPractice(base: SongEntry): Promise<{
-    song: SongEntry;
-    lyrics?: string;
-    hint: string | null;
-    stillNeedsFetch: boolean;
-  }> {
-    const resolved = resolveSongEntry(base);
-    if (hasVerifiedPracticeLyrics(resolved)) {
-      return { song: resolved, lyrics: resolved.lyrics!, hint: null, stillNeedsFetch: false };
-    }
-
-    const catalogMatch =
-      findBuiltinVerifiedMatch(resolved.artist, resolved.title)
-      ?? findVerifiedCatalogMatch(resolved.artist, resolved.title, allSongsRef.current);
-    if (catalogMatch && catalogMatch.id !== resolved.id) {
-      const fromDb = await loadSongForPractice(catalogMatch);
-      if (hasVerifiedPracticeLyrics(fromDb)) {
-        return { song: fromDb, lyrics: fromDb.lyrics!, hint: null, stillNeedsFetch: false };
-      }
-    }
-
-    const slugHint = pesniSlugFromResultId(resolved.id) ?? undefined;
-    let working = resolved;
-    let onlineFetchErr: string | null = null;
-
-    try {
-      const { detail, provider } = await fetchOnDemandChordSheetAuto(
-        resolved.artist,
-        resolved.title,
-        {
-          slugHint,
-          onProgress: p => setChordFetchProgress(p),
-        },
-      );
-      const persisted = await ensureSongInUserLibrary(detail, provider);
-      await upsertUserSong(persisted);
-      await reloadLibrary();
-      const full = await loadSongForPractice(persisted);
-      setOnDemandAttribution(detail.attribution ?? null);
-      working = full;
-      if (hasVerifiedPracticeLyrics(full)) {
-        return { song: full, lyrics: full.lyrics!, hint: null, stillNeedsFetch: false };
-      }
-    } catch (e) {
-      if (__DEV__) console.warn('[RecoTune] auto tab fetch', e);
-      onlineFetchErr = chordFetchErrorHint(e);
-    }
-
-    if (hasVerifiedPracticeLyrics(working)) {
-      return { song: working, lyrics: working.lyrics!, hint: null, stillNeedsFetch: false };
-    }
-
-    const stillNeedsFetch = needsOnDemandChordFetch(working);
-    const hint = stillNeedsFetch ? onlineFetchErr : null;
-    return {
-      song: working,
-      lyrics: hasVerifiedPracticeLyrics(working) ? working.lyrics : undefined,
-      hint,
-      stillNeedsFetch,
-    };
-  }
-
-  async function runAutoChordEnrichment(initial: SongEntry) {
-    if (chordFetchLoading) return;
-    setChordFetchLoading(true);
-    const proxy = effectiveChordFetchUrl(providerSettings);
-    setChordFetchProgress(
-      proxy ? { source: 'amdm', stage: 'search' } : { source: 'pesni_ru', stage: 'search' },
-    );
-    setAutoChordFetchDone(false);
-    try {
-      const result = await enrichSongForPractice(initial);
-      setPracticeSong(result.song);
-      const chordLine = result.lyrics ? (result.song.chords?.trim() || '') : '';
-      setPracticeInput(chordLine);
-      parsePracticeInput(chordLine);
-      setPracticeChordIdx(0);
-      if (result.lyrics) {
-        setPracticeLyrics(result.lyrics);
-        setPracticeContentHint(null);
-      } else {
-        setPracticeLyrics('');
-        if (result.stillNeedsFetch) {
-          setPracticeContentHint(PROGRESSION_ONLY_HINT);
-        }
-      }
-      setPracticeFetchHint(result.hint);
-    } finally {
-      setChordFetchLoading(false);
-      setChordFetchProgress(null);
-      setAutoChordFetchDone(true);
-    }
   }
 
   async function persistProviderSettings(next: ProviderSettings) {
@@ -2050,109 +1962,112 @@ export default function ChordsScreen() {
       chords: addForm.chords.trim(),
       lyrics: addForm.lyrics.trim() || undefined,
       chordProVerified: addForm.lyrics.trim()
-        ? /\[[A-H][#b\d]/i.test(addForm.lyrics)
+        ? hasAnnotatedLyrics(addForm.lyrics)
         : undefined,
     };
     await saveCustomSong(song);
     setShowAddSong(false);
   }
 
+  function cancelSongRequest() {
+    songRequest.current++;
+    setPracticePage(page => page.kind === 'loading' ? { kind: 'library' } : page);
+  }
+
   function openPracticeLibrary(prefill?: string) {
-    if (mode !== 'practice') {
-      if (liveActive) stopLive();
-      if (pitchActive) stopPitchDetection();
-      setMode('practice');
+    Keyboard.dismiss();
+    if (mode !== 'practice') switchMode('practice');
+    cancelSongRequest();
+    stopPracticeTools();
+    clearPracticeSelection();
+    setPracticePage({ kind: 'library' });
+    if (prefill?.trim()) {
+      setLibSearch(prefill.trim());
+      setLibArtistFilter(null);
+      setLibFavOnly(false);
+      setLibFullTabsOnly(false);
     }
-    if (prefill?.trim()) setLibSearch(prefill.trim());
-    setShowLibrary(true);
-    if (librarySongs.length === 0) void reloadLibrary();
   }
 
   async function pickSong(song: SongEntry) {
-    const provider = providerForSong(song);
-    const persisted = await ensureSongInUserLibrary(song, provider);
-    if (persisted.id !== song.id) await reloadLibrary();
-    const resolved = await loadSongForPractice(persisted);
-    const savedTranspose = await getSongTranspose(resolved.id);
-    setPracticeTranspose(savedTranspose);
-    setPracticeSong(resolved);
-    setOnDemandAttribution(null);
-    setPracticeContentHint(null);
-    setPracticeFetchHint(null);
-    setAutoChordFetchDone(false);
-    const verifiedLyrics = hasVerifiedPracticeLyrics(resolved);
-    const chordLine = verifiedLyrics ? (resolved.chords?.trim() || '') : '';
-    setPracticeInput(chordLine);
-    parsePracticeInput(chordLine);
-    setPracticeChordIdx(0);
-    setLyricsEditMode(false);
-    setShowLibrary(false);
-    if (verifiedLyrics) {
-      setPracticeLyrics(resolved.lyrics!);
-      setAutoChordFetchDone(true);
-    } else if (needsOnDemandChordFetch(resolved)) {
-      setPracticeLyrics('');
-      setPracticeContentHint(PROGRESSION_ONLY_HINT);
-      void runAutoChordEnrichment(resolved);
-    } else {
-      setPracticeLyrics('');
-      setAutoChordFetchDone(true);
-    }
-  }
-
-  async function runOnDemandChordFetch(options?: { silent?: boolean }) {
-    const base = practiceSong;
-    if (!base || chordFetchLoading) return;
-    const slugHint = pesniSlugFromResultId(base.id) ?? undefined;
-    setChordFetchLoading(true);
-    setChordFetchProgress({ source: 'amdm', stage: 'search' });
+    Keyboard.dismiss();
+    if (mode !== 'practice') switchMode('practice');
+    stopPracticeTools();
+    clearPracticeSelection();
+    const request = ++songRequest.current;
+    const current = () => request === songRequest.current;
+    setPracticePage({ kind: 'loading', song, online: false, progress: null });
+    let resolved = song;
+    let hint: string | null = null;
+    let attribution: ProviderAttribution | null = null;
+    let transpose = 0;
     try {
-      const { detail, provider } = await fetchOnDemandChordSheetAuto(
-        base.artist,
-        base.title,
-        {
-          slugHint,
-          onProgress: p => setChordFetchProgress(p),
-        },
-      );
-
-      const persisted = await ensureSongInUserLibrary(detail, provider);
-      await upsertUserSong(persisted);
-      await reloadLibrary();
-      setOnDemandAttribution(detail.attribution ?? null);
-      const full = await loadSongForPractice(persisted);
-      setPracticeSong(full);
-      setPracticeInput(full.chords?.trim() || '');
-      parsePracticeInput(full.chords?.trim() || '');
-      setPracticeChordIdx(0);
-      if (hasVerifiedPracticeLyrics(full)) {
-        setPracticeLyrics(full.lyrics!);
-        setPracticeContentHint(null);
-        setPracticeFetchHint(null);
+      resolved = await loadSongForPractice(song);
+      if (!current()) return;
+      if (needsOnDemandChordFetch(resolved)) {
+        // Never substitute a cover or another artist with a similar song title.
+        const key = indexSong(resolved).key;
+        const match = allSongsRef.current.find(row => hasCatalogTab(row) && indexSong(row).key === key);
+        if (match && match.id !== resolved.id) {
+          const alternative = await loadSongForPractice(match);
+          if (!current()) return;
+          if (hasVerifiedPracticeLyrics(alternative)) resolved = alternative;
+        }
       }
-      setAutoChordFetchDone(true);
-      scrollYRef.current = 0;
-      setTimeout(() => {
-        lyricsScrollRef.current?.scrollTo({ y: 0, animated: false });
-      }, 350);
+      if (needsOnDemandChordFetch(resolved)) {
+        const report = (progress: OnDemandAutoProgress | null) => {
+          if (current()) setPracticePage({ kind: 'loading', song, online: true, progress });
+        };
+        report(null);
+        try {
+          const { detail, provider } = await fetchOnDemandChordSheetAuto(
+            resolved.artist, resolved.title,
+            {
+              slugHint: pesniSlugFromResultId(resolved.id) ?? undefined,
+              preferred: resolved.id.startsWith('remote_ug_') ? 'ultimate_guitar'
+                : resolved.id.startsWith('remote_amdm_') ? 'amdm' : undefined,
+              onProgress: report, current,
+            },
+          );
+          if (!current()) return;
+          const sheet = resolveSongEntry(detail);
+          if (!hasVerifiedPracticeLyrics(sheet)) throw new Error('Empty chord sheet');
+          resolved = await ensureSongInUserLibrary(sheet, provider);
+          if (!current()) return;
+          attribution = detail.attribution ?? null;
+          void reloadLibrary();
+        } catch (e) {
+          if (!current()) return;
+          hint = chordFetchErrorHint(e);
+        }
+      }
+      transpose = await getSongTranspose(resolved.id);
     } catch (e) {
-      if (__DEV__) console.warn('[RecoTune] on-demand chord fetch', e);
-      if (!options?.silent) {
-        setPracticeFetchHint(chordFetchErrorHint(e));
-      }
-    } finally {
-      setChordFetchLoading(false);
-      setChordFetchProgress(null);
+      if (__DEV__) console.warn('[RecoTune] open song', e);
+      hint = 'Не удалось прочитать песню из базы. Попробуйте ещё раз.';
     }
+    if (!current()) return;
+    const lyrics = hasVerifiedPracticeLyrics(resolved) ? resolved.lyrics! : '';
+    const sequence = resolved.chords?.trim() || '';
+    setPracticeSong(resolved);
+    setPracticeTranspose(transpose);
+    parsePracticeInput(sequence, lyrics);
+    setPracticeLyrics(lyrics);
+    setShowPracticePanel(!lyrics && !!sequence);
+    setOnDemandAttribution(attribution);
+    setPracticeContentHint(hint);
+    setPracticePage({ kind: 'song' });
   }
 
-  function openOnDemandChordFetchManual() {
-    if (!practiceSong || !needsOnDemandChordFetch(practiceSong)) return;
-    void runOnDemandChordFetch();
-  }
-
-  function parsePracticeInput(text: string) {
+  function parsePracticeInput(text: string, lyrics = '') {
     const chords = extractChordSequence(text);
+    const known = new Set(chords);
+    for (const chord of extractChordSequence(lyrics)) {
+      if (!known.has(chord)) {
+        known.add(chord);
+        chords.push(chord);
+      }
+    }
     setPracticeChords(chords);
     setPracticeChordIdx(0);
   }
@@ -2165,6 +2080,10 @@ export default function ChordsScreen() {
   }
 
   function startPitchDetection() {
+    if (captureInProgress()) {
+      Alert.alert('Микрофон занят записью');
+      return;
+    }
     setPitchActive(true);
     setVoiceNote('—'); setVoiceFreq(0); setVoiceCents(0);
     setVoiceHistory([]);
@@ -2192,29 +2111,40 @@ export default function ChordsScreen() {
   }
 
   /* ── Switch mode helper ── */
-  function switchMode(m: Mode) {
-    if (liveActive) stopLive();
+  function stopPracticeTools() {
+    stopAutoScroll();
     if (pitchActive) stopPitchDetection();
-    setMode(m);
-    if (m === 'live') {
-      setChord('—'); setKey(''); setNotes([]);
-      setVoiceNote('—'); setVoiceFreq(0); setVoiceCents(0);
-      pendingPracticeVoiceRef.current = false;
-      if (wvReadyRef.current) { sendCmd('start'); } else { pendingStartRef.current = true; }
-      setLiveActive(true);
+    void stopPracticeRec();
+    if (practiceClickOn) {
+      stopMetronomeClick();
+      setPracticeClickOn(false);
     }
+    setTabBarHidden(false);
+  }
+
+  function switchMode(m: Mode) {
+    if (m === mode) return;
+    Keyboard.dismiss();
+    if (liveActive) stopLive();
+    if (mode === 'practice') {
+      cancelSongRequest();
+      stopPracticeTools();
+    }
+    if (mode === 'identify') cancelIdentify();
+    setMode(m);
+    if (m === 'live') startLive();
   }
 
   function clearPracticeSelection() {
     setPracticeSong(null);
-    setPracticeInput('');
     setPracticeChords([]);
     setPracticeChordIdx(0);
     setPracticeLyrics('');
     setPracticeContentHint(null);
-    setPracticeFetchHint(null);
+    setPracticeTranspose(0);
     setOnDemandAttribution(null);
-    setAutoChordFetchDone(false);
+    setShowPracticePanel(false);
+    setShowTextTools(false);
     setLyricsEditMode(false);
     stopAutoScroll();
   }
@@ -2245,36 +2175,20 @@ export default function ChordsScreen() {
         setLibArtistFilter(null);
         return true;
       }
-      if (practiceSong) {
-        setShowLibrary(false);
-        return true;
-      }
       return false;
     }
-    if (lyricsEditMode) {
+    if (showPractice && lyricsEditMode) {
+      parsePracticeInput(practiceSong?.chords ?? practiceChords.join(' '), practiceLyrics);
       setLyricsEditMode(false);
       return true;
     }
-    if (mode === 'practice' && (practiceSong || practiceInput.trim())) {
-      // Back from a song → reset immersive/tab bar and return to the song list in one clean step
-      lyricsImmersiveRef.current = false;
-      setTabBarHidden(false);
-      clearPracticeSelection();
-      setShowLibrary(true);
-      return true;
-    }
-    if (tabBarHidden) {
-      lyricsImmersiveRef.current = false;
-      setTabBarHidden(false);
-      setShowPracticePanel(true);
+    if (mode === 'practice') {
+      openPracticeLibrary();
       return true;
     }
     if (mode === 'identify') {
       if (isRecognizing) {
-        if (timerRef.current) clearInterval(timerRef.current);
-        void stopRec();
-        setIsRecognizing(false);
-        setRecSecs(0);
+        cancelIdentify();
         return true;
       }
       if (
@@ -2317,15 +2231,19 @@ export default function ChordsScreen() {
     showBasicChordsModal,
     showInstrumentModal,
     showLibrary,
-    setShowLibrary,
+    showPractice,
+    practiceSong,
+    practiceChords,
+    practiceLyrics,
+    pitchActive,
+    liveActive,
+    practiceClickOn,
     libSearch,
     libArtistFilter,
     lyricsEditMode,
     tabBarHidden,
     setTabBarHidden,
     mode,
-    practiceSong,
-    practiceInput,
     isRecognizing,
     songResult,
     lyrics,
@@ -2349,7 +2267,10 @@ export default function ChordsScreen() {
   const onPracticeChordTap = useCallback((c: string) => {
     if (autoScrollFrameRef.current != null) stopAutoScroll();
     const idx = displayPracticeChords.findIndex(ch => ch === c);
-    if (idx >= 0) setPracticeChordIdx(idx);
+    if (idx >= 0) {
+      setPracticeChordIdx(idx);
+      setShowPracticePanel(true);
+    }
   }, [displayPracticeChords, stopAutoScroll]);
 
   const applyPracticeLyricsZoom = useCallback((zoom: number) => {
@@ -2428,78 +2349,11 @@ export default function ChordsScreen() {
   /** Гриф / график / ноты — если всё выкл., не держим пустую строку под шапкой панели */
   const practiceDiagAny =
     showPracticeFretboard || showPracticePitchGraph || showPracticeNoteMatch;
-  /** Высота колонки практики (оценка): текст — ~70% при открытой панели, ~92% при свёрнутой (гриф+график скрыты) */
-  const bottomTabsH = tabBarHidden ? 0 : 56 + (insets.bottom || 8);
-  const practiceBodyApproxH = Math.max(
-    220,
-    windowH - insets.top - 8 - 44 - 52 - bottomTabsH - practiceDockHeight - 10,
-  );
-  const lyricsMinHeightRaw = hasLyricsBody
-    ? Math.round(practiceBodyApproxH * (showPracticePanel ? 0.7 : 0.92))
-    : 0;
-  /** Верхняя панель не больше ~30% тела практики при тексте — больше места строкам */
-  const practiceTopMaxH = hasLyricsBody && showPracticePanel
-    ? Math.round(practiceBodyApproxH * (practiceDiagAny ? 0.3 : 0.18))
-    : undefined;
-  /** Резерв под бар + панель + шапку текста/BPM — чтобы minHeight не сжимал ScrollView в полоску */
-  const practiceLyricsChromeH =
-    52
-    + (showPracticePanel && practiceTopMaxH != null ? practiceTopMaxH : 0)
-    + 88;
-  const lyricsMinHeightFit = hasLyricsBody
-    ? Math.max(140, practiceBodyApproxH - practiceLyricsChromeH)
-    : 0;
-  /** При свёрнутой панели — нижний предел по полному экрану; при открытой — не больше оставшейся высоты */
-  const lyricsMinHeightTarget =
-    hasLyricsBody && !showPracticePanel
-      ? Math.max(lyricsMinHeightRaw, Math.round(windowH * 0.76), lyricsMinHeightFit)
-      : hasLyricsBody
-        ? Math.max(
-            Math.min(lyricsMinHeightRaw, lyricsMinHeightFit),
-            Math.round(practiceBodyApproxH * 0.42),
-          )
-        : 0;
-  /**
-   * Жёсткий потолок = реально доступная высота тела практики.
-   * `windowH * 0.76` не учитывает шапку/бар/док/insets, поэтому в immersive он
-   * мог превысить высоту flex-родителя: колонка текста переполняла столбец, и на
-   * Android оставался «маленький кусок аккордов + чёрная зона». minHeight — только
-   * нижний предел, чтобы текст не сжимался в ленточку; выше доступного он не нужен.
-   */
-  const lyricsMinHeight = hasLyricsBody
-    ? Math.min(lyricsMinHeightTarget, practiceBodyApproxH)
-    : 0;
-
   useEffect(() => {
     restoreLyricsScrollAfterLayout();
-  }, [lyricsMinHeight, showPracticePanel, restoreLyricsScrollAfterLayout]);
+  }, [practiceLyricsViewportH, showPracticePanel, restoreLyricsScrollAfterLayout]);
 
-  /** С текстом песни — компактнее график, чтобы зона текста+аккордов занимала больше экрана */
-  const practiceEmbedChartH = hasLyricsBody
-    ? (immersiveLyrics ? 44 : 56)
-    : (immersiveLyrics ? 108 : 128);
-
-  /** LIVE: панель «АККОРДЫ» — было ~85% окна минус chrome; ×1.5 к запасу, не выше реального потолка под шапкой/доком */
-  const liveChordTimelineMinH = useMemo(() => {
-    const tabH = tabBarHidden ? 0 : 56 + (insets.bottom || 8);
-    const aboveList =
-      (insets.top + 8)
-      + 50
-      + 92
-      + liveDockHeight
-      + 10;
-    const baseline = windowH * 0.85 - tabH - aboveList;
-    const ceiling =
-      windowH
-      - tabH
-      - (insets.top + 8)
-      - 44
-      - 78
-      - liveDockHeight
-      - 6;
-    const boosted = Math.round(baseline * 1.5);
-    return Math.max(300, Math.min(Math.max(280, Math.floor(ceiling)), boosted));
-  }, [windowH, insets.top, insets.bottom, tabBarHidden, liveDockHeight]);
+  const practiceEmbedChartH = hasLyricsBody ? 48 : 128;
 
   const practiceTopPanelContent = (
     <View style={styles.practiceTopPanel}>
@@ -2645,50 +2499,14 @@ export default function ChordsScreen() {
             color={practiceChordIdx < displayPracticeChords.length - 1 ? '#ccc' : '#222'} />
         </TouchableOpacity>
       </View>
-      {practiceFetchHint ? (
-        <Text style={styles.practiceFetchHint} numberOfLines={2}>
-          {practiceFetchHint}
-        </Text>
-      ) : null}
-      {__DEV__ && practiceSong && needsOnDemandChordFetch(practiceSong) ? (
-        <Text style={styles.practiceFetchDevUrl} numberOfLines={2}>
-          API: {effectiveChordFetchUrl(providerSettings) || '—'} (
-          {resolveChordFetchUrlDetailed().sourceLabel})
-        </Text>
-      ) : null}
-      {chordFetchLoading ? (
-        <View style={{ alignItems: 'center', paddingVertical: 4 }}>
-          <ActivityIndicator size="small" color="#7c4dff" />
-          {chordFetchProgressLabel(chordFetchProgress) ? (
-            <Text style={{ color: '#666', fontSize: 10, marginTop: 4 }}>
-              {chordFetchProgressLabel(chordFetchProgress)}
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
     </View>
   );
 
-  const practiceTopPanelWrapStyle = [
-    { flexShrink: 0 },
-    practiceTopMaxH != null && { maxHeight: practiceTopMaxH },
-  ];
-
   return (
-    <View style={styles.screenFill}>
-    <View style={[styles.container, { paddingTop: insets.top + 8 }]}>
-      <View style={[
-        styles.mainScreenColumn,
-        (mode === 'practice' || mode === 'live') && {
-          paddingBottom: mode === 'practice' ? practiceDockHeight : liveDockHeight,
-        },
-      ]}>
+    <View style={[styles.container, { paddingTop: topSafe + 8 }]}>
+      <View style={styles.mainScreenColumn}>
       {/* ── Header ── */}
       <View style={styles.header}>
-        <View>
-          <Text style={styles.title}>CHORDS</Text>
-          {__DEV__ ? <Text style={styles.devBuildText}>{CHORDS_DEV_BUILD}</Text> : null}
-        </View>
         <View style={styles.modePills}>
           {(['live','practice','identify'] as Mode[]).map(m => {
             const labels: Record<Mode,string>   = { live:'LIVE', practice:'ПРАКТИКА', identify:'НАЙТИ' };
@@ -2699,18 +2517,283 @@ export default function ChordsScreen() {
                 style={[styles.pill, mode === m && styles.pillActive]}
                 onPress={() => switchMode(m)}
               >
-                <Ionicons name={icons[m]} size={12} color={mode === m ? '#0a0a0f' : '#555'} />
+                <Ionicons name={icons[m]} size={12} color={mode === m ? '#0a0a0f' : '#b3b3c5'} />
                 <Text style={[styles.pillText, mode === m && styles.pillTextActive]}>{labels[m]}</Text>
               </TouchableOpacity>
             );
           })}
         </View>
       </View>
-      {catalogUpgradeToast ? (
+      {showLibrary && catalogUpgradeToast ? (
         <View style={{ backgroundColor: '#00e67622', paddingHorizontal: 12, paddingVertical: 8, marginBottom: 6, borderRadius: 8, marginHorizontal: 4 }}>
           <Text style={{ color: '#00e676', fontSize: 12, fontWeight: '600' }}>{catalogUpgradeToast}</Text>
         </View>
       ) : null}
+
+      {showLibrary ? (
+        <View style={styles.libraryPage}>
+          <View style={styles.libraryControls}>
+          {/* Header */}
+          <View style={[styles.libHeader, { paddingRight: 12, alignItems: 'center' }]}>
+            <Pressable
+              style={styles.libHeaderTitleBlock}
+              onLongPress={() => { void openProviderSettings(); }}
+              delayLongPress={500}
+              accessibilityHint="Долгое нажатие — расширенные настройки источников"
+            >
+              <Text style={styles.libTitle}>БАЗА ПЕСЕН</Text>
+              <Text style={styles.libSubtitle} numberOfLines={1}>
+                {libCountLabel}{search.pending ? ' · ищем в сети…' : search.failed ? ' · часть сайтов недоступна'
+                  : !libSearch && userSongCount > 0 ? ' · своих ' + userSongCount : ''}
+              </Text>
+              {libraryInitError ? (
+                <Text style={{ color: '#ff6b6b', fontSize: 11, marginTop: 6 }} numberOfLines={2}>
+                  {formatMetadataSyncError(new Error(libraryInitError))}
+                </Text>
+              ) : null}
+            </Pressable>
+            <View style={styles.libHeaderActions}>
+              <TouchableOpacity
+                onPress={() => { setShowBasicChordsModal(true); }}
+                style={styles.libHeaderIconBtn}
+                accessibilityRole="button"
+                accessibilityLabel="Справочник аккордов"
+              >
+                <Ionicons name="grid-outline" size={18} color="#ff9800" />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => { void importChordProFile(true); }} accessibilityLabel="Импортировать песню" style={styles.libHeaderIconBtn}>
+                <Ionicons name="document-text-outline" size={20} color="#00e676" />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => { void exportLibraryJson(); }} accessibilityLabel="Экспортировать библиотеку" style={styles.libHeaderIconBtn}>
+                <Ionicons name="share-outline" size={20} color="#888" />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => openAddSong()} accessibilityLabel="Добавить песню" style={styles.libHeaderIconBtn}>
+                <Ionicons name="add-circle-outline" size={22} color="#b388ff" />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {/* Search */}
+          <View style={styles.libSearchRow}>
+            <Ionicons name="search" size={16} color="#444" style={{ marginLeft: 10 }} />
+            <TextInput
+              style={styles.libSearchInput}
+              placeholder="Песня или исполнитель…"
+              maxLength={140}
+              placeholderTextColor="#666"
+              value={libSearch}
+              onChangeText={setLibSearch}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
+            />
+            {search.pending > 0 && <ActivityIndicator size="small" color="#b388ff" />}
+            {libSearch ? (
+              <Pressable
+                onPress={() => {
+                  setLibSearch('');
+                }}
+                hitSlop={12}
+                style={{ padding: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel="Очистить поиск"
+              >
+                <Ionicons name="close-circle" size={16} color="#444" />
+              </Pressable>
+            ) : null}
+          </View>
+
+          {libSearch.trim().length >= 2 && !libFavOnly && !libFullTabsOnly &&
+            providerSettings?.onDemandChordSource === 'auto' && !providerSettings.enabled.pesni_ru && (
+            <Pressable style={{ alignSelf: 'flex-start', paddingVertical: 6, paddingHorizontal: 12 }}
+              onPress={() => void persistProviderSettings({
+                ...providerSettings, enabled: { ...providerSettings.enabled, pesni_ru: true },
+              })}>
+              <Text style={{ color: '#bda2ff', fontSize: 13 }}>＋ Включить поиск по исполнителям на Pesni.ru</Text>
+            </Pressable>
+          )}
+          {/* Исполнители / песни + избранное / табы */}
+          <View style={styles.libFilterRow}>
+            <Pressable
+              onPress={() => {
+                setLibSearch('');
+                setLibBrowse('artists');
+                setLibArtistFilter(null);
+              }}
+              hitSlop={8}
+              style={[styles.libFilterPill, libBrowse === 'artists' && !libSearch.trim() && styles.libFilterPillBrowseActive]}
+            >
+              <Text style={[styles.libFilterPillText, libBrowse === 'artists' && !libSearch.trim() && styles.libFilterPillBrowseText]}>Исполнители</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                setLibSearch('');
+                setLibBrowse('songs');
+                setLibArtistFilter(null);
+              }}
+              hitSlop={8}
+              style={[styles.libFilterPill, libBrowse === 'songs' && !libSearch.trim() && !libArtistFilter && styles.libFilterPillBrowseActive]}
+            >
+              <Text style={[styles.libFilterPillText, libBrowse === 'songs' && !libSearch.trim() && !libArtistFilter && styles.libFilterPillBrowseText]}>Песни</Text>
+            </Pressable>
+            {libArtistFilter ? (
+              <Pressable onPress={() => setLibArtistFilter(null)} hitSlop={8} style={[styles.libFilterPill, styles.libFilterPillBrowseActive, { maxWidth: '100%' }]}>
+                <Text style={[styles.libFilterPillText, styles.libFilterPillBrowseText]} numberOfLines={1}>← {libArtistFilter}</Text>
+              </Pressable>
+            ) : null}
+            <TouchableOpacity onPress={() => setLibFavOnly(v => !v)}
+              style={[styles.libFilterPill, libFavOnly && styles.libFilterPillActive]}>
+              <Text style={[styles.libFilterPillText, libFavOnly && styles.libFilterPillTextActive]}>⭐ Избранное</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => setLibFullTabsOnly(v => !v)}
+              style={[styles.libFilterPill, libFullTabsOnly && styles.libFilterPillTabsActive]}>
+              <Text style={[styles.libFilterPillText, libFullTabsOnly && { color: '#00e676' }]}>ТАБЫ</Text>
+            </TouchableOpacity>
+          </View>
+          </View>
+
+          {catalogSyncPct != null ? (
+            <View style={styles.libSyncBox}>
+              <Text style={styles.libSyncText}>Синхронизация базы {catalogSyncPct}%</Text>
+              <View style={styles.libSyncTrack}>
+                <View style={[styles.libSyncFill, { width: `${catalogSyncPct}%` }]} />
+              </View>
+            </View>
+          ) : null}
+
+          {/* Song list */}
+          <FlatList
+            style={styles.libList}
+            data={libListRows}
+            extraData={`${libBrowse}|${libArtistFilter ?? ''}|${libSearch}|${favorites.size}|${libFavOnly}|${libFullTabsOnly}`}
+            keyExtractor={item => item.id}
+            initialNumToRender={24}
+            maxToRenderPerBatch={24}
+            windowSize={11}
+            updateCellsBatchingPeriod={50}
+            removeClippedSubviews={false}
+            keyboardShouldPersistTaps="always"
+            keyboardDismissMode="on-drag"
+            contentContainerStyle={libListRows.length === 0 ? styles.libListEmptyContent : styles.libListContent}
+            ListEmptyComponent={
+              allSongs.length === 0 && libraryInitError ? (
+                <TouchableOpacity style={styles.lyricsEmptyBtn} onPress={() => void reloadLibrary()}>
+                  <Text style={styles.lyricsEmptyBtnText}>Повторить загрузку базы</Text>
+                </TouchableOpacity>
+              ) : allSongs.length === 0 && catalogSyncPct == null ? (
+                <View style={styles.loadingBody}>
+                  <ActivityIndicator color="#b388ff" />
+                  <Text style={styles.loadingDetail}>Открываем базу песен…</Text>
+                </View>
+              ) : catalogSyncPct != null ? undefined : (
+                <Text style={styles.identEmptyHint}>
+                  {libSearch.trim() ? librarySearchEmptyHint() : libFavOnly ? libraryFavoritesEmptyHint() : 'Список пуст.'}
+                </Text>
+              )
+            }
+            renderItem={({ item }) => {
+              if (item.kind === 'artist') {
+                return (
+                  <TouchableOpacity
+                    style={styles.libItem}
+                    onPress={() => setLibArtistFilter(item.name)}
+                    activeOpacity={0.7}
+                  >
+                    <View style={[styles.libItemDot, { backgroundColor: '#7c4dff' }]} />
+                    <View style={styles.libItemInfo}>
+                      <Text style={styles.libItemTitle}>{item.name}</Text>
+                      <Text style={styles.libItemArtist}>
+                        {item.count} песен{item.tabCount > 0 ? ` · ${item.tabCount} таб.` : ''}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color="#444" />
+                  </TouchableOpacity>
+                );
+              }
+              const song = item.song;
+              const badge = songContentBadge(song);
+              const diffColor = badge === 'metadata' ? '#b388ff' : song.difficulty === 1 ? '#00e676' : song.difficulty === 2 ? '#ffeb3b' : '#ff5252';
+              const isFav = favorites.has(song.id);
+              const isCustom = song.id.startsWith('custom_');
+              const chordSnippet = song.chords?.trim() ?? '';
+              return (
+                <TouchableOpacity style={styles.libItem} onPress={() => pickSong(song)} activeOpacity={0.7}>
+                  <View style={[styles.libItemDot, { backgroundColor: diffColor }]} />
+                  <View style={styles.libItemInfo}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      <Text style={styles.libItemTitle}>{song.title}</Text>
+                      {isCustom && <Text style={{ color: '#7c4dff', fontSize: 9, fontWeight: '800' }}>МОЯ</Text>}
+                    </View>
+                    <Text style={styles.libItemArtist}>{song.artist}</Text>
+                    {(() => {
+                      const label =
+                        badge === 'progression' && chordSnippet
+                          ? `прогр.: ${chordSnippet}`
+                          : chordSnippet || (badge === 'metadata' ? 'Нажмите, чтобы найти аккорды' : '—');
+                      return (
+                        <Text
+                          style={[styles.libItemChords, !chordSnippet && styles.libItemChordsMuted]}
+                          numberOfLines={1}
+                        >
+                          {label}
+                        </Text>
+                      );
+                    })()}
+                  </View>
+                  <View style={styles.libItemRight}>
+                    <Text
+                      style={[
+                        styles.libItemHasLyrics,
+                        badge === 'chords' && { color: '#00e676' },
+                      ]}
+                    >
+                      {badge === 'metadata' ? (song.id.startsWith('meta_') ? 'название' : 'онлайн') : songContentBadgeLabel(badge)}
+                    </Text>
+                    <Text style={styles.libItemGenre}>{song.genre}</Text>
+                    {song.bpm ? <Text style={styles.libItemBpm}>{song.bpm} BPM</Text> : null}
+                    {song.key ? <Text style={styles.libItemKey}>{song.key}</Text> : null}
+                  </View>
+                  {badge === 'metadata' ? <Ionicons name="cloud-download-outline" size={18} color="#b388ff" /> :
+                  <TouchableOpacity onPress={() => toggleFavorite(song.id)} style={{ padding: 6 }}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+                    <Ionicons name={isFav ? 'star' : 'star-outline'} size={18}
+                      color={isFav ? '#ff9800' : '#333'} />
+                  </TouchableOpacity>}
+                  {isCustom && (
+                    <View style={{ flexDirection: 'row', gap: 2 }}>
+                      <TouchableOpacity onPress={() => openAddSong(song)} style={{ padding: 6 }}
+                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+                        <Ionicons name="create-outline" size={16} color="#555" />
+                      </TouchableOpacity>
+                      <TouchableOpacity onPress={() => Alert.alert('Удалить?', song.title, [
+                        { text: 'Отмена' },
+                        { text: 'Удалить', style: 'destructive', onPress: () => deleteCustomSong(song.id) },
+                      ])} style={{ padding: 6 }}
+                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+                        <Ionicons name="trash-outline" size={16} color="#c0392b" />
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </TouchableOpacity>
+              );
+            }}
+          />
+        </View>
+      ) : null}
+
+      {mode === 'practice' && practicePage.kind === 'loading' && (
+        <ScrollView contentContainerStyle={styles.loadingBody}>
+          <ActivityIndicator size="large" color="#b388ff" />
+          <Text style={styles.loadingTitle} numberOfLines={2}>{practicePage.song.title}</Text>
+          <Text style={styles.loadingDetail} numberOfLines={1}>{practicePage.song.artist}</Text>
+          <Text style={styles.loadingStatus} accessibilityLiveRegion="polite">
+            {practicePage.online ? chordFetchProgressLabel(practicePage.progress) : 'Открываем песню из базы…'}
+          </Text>
+          <TouchableOpacity accessibilityRole="button" onPress={() => openPracticeLibrary()} style={styles.lyricsEmptyBtn}>
+            <Text style={styles.lyricsEmptyBtnText}>Отменить</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      )}
 
       {/* ── LIVE MODE ── */}
       {mode === 'live' && (
@@ -2750,7 +2833,7 @@ export default function ChordsScreen() {
             </View>
           )}
 
-          <View style={[styles.liveSegOuter, { minHeight: liveChordTimelineMinH }]}>
+          <View style={styles.liveSegOuter}>
             <View style={styles.liveSeqHeader}>
               <Text style={styles.liveSeqTitle}>
                 {liveActive ? '● ЗАПИСЬ' : 'АККОРДЫ'}
@@ -2807,7 +2890,7 @@ export default function ChordsScreen() {
       )}
 
       {/* ── PRACTICE MODE ── */}
-      {mode === 'practice' && !showLibrary && (
+      {showPractice && (
         <View style={styles.practiceRootColumn}>
           <View style={{ flexShrink: 0 }}>
             <View style={styles.practiceBarRow}>
@@ -2816,13 +2899,11 @@ export default function ChordsScreen() {
                 onPress={() => openPracticeLibrary()}
                 activeOpacity={0.75}
                 accessibilityRole="button"
-                accessibilityLabel="База песен"
+                accessibilityLabel="К списку песен"
               >
-                <Ionicons name="library" size={17} color="#fff" />
+                <Ionicons name="chevron-back" size={18} color="#fff" />
                 <Text style={styles.practiceBarBtnLibText} numberOfLines={1}>
-                  {practiceInput
-                    ? practiceInput.split(/\s+/).slice(0, 4).join(' ') + (practiceInput.split(/\s+/).length > 4 ? '…' : '')
-                    : 'База песен'}
+                  {practiceSong ? practiceSong.title + ' · ' + practiceSong.artist : 'Аккорды LIVE'}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -2850,73 +2931,58 @@ export default function ChordsScreen() {
                 accessibilityRole="button"
                 accessibilityLabel="Справочник аккордов"
               >
-                <Ionicons name="grid-outline" size={16} color="#ff9800" />
-                <Text style={styles.practiceBarBtnRefText}>Справочник</Text>
+                <Ionicons name="grid-outline" size={20} color="#ff9800" />
               </TouchableOpacity>
             </View>
 
-            {showPracticePanel && (hasLyricsBody ? (
-              <View style={practiceTopPanelWrapStyle}>
-              {practiceTopPanelContent}
-              </View>
-            ) : (
-              <ScrollView
-                style={practiceTopPanelWrapStyle}
-                scrollEnabled
-                nestedScrollEnabled
-                showsVerticalScrollIndicator
-                keyboardShouldPersistTaps="handled"
-                bounces={false}
-              >
-              {practiceTopPanelContent}
-              </ScrollView>
-            ))}
           </View>
+          {showPracticePanel && (
+            <ScrollView
+              style={styles.practiceToolsScroll}
+              nestedScrollEnabled
+              keyboardShouldPersistTaps="handled"
+              bounces={false}
+            >
+              {practiceTopPanelContent}
+            </ScrollView>
+          )}
 
-          <View
-            style={[
-              styles.practiceLyricsStack,
-              hasLyricsBody && lyricsMinHeight > 0 && { minHeight: lyricsMinHeight },
-            ]}
-          >
+          <View style={styles.practiceLyricsStack}>
             <View style={styles.lyricsPanelHeader}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.lyricsPanelTitle}>
                   {lyricsEditMode ? 'РЕДАКТИРОВАТЬ' : practiceLyrics ? 'ТЕКСТ + АККОРДЫ' : 'ТЕКСТ'}
                 </Text>
-                {!practiceLyrics && !lyricsEditMode && (
-                  <Text style={{ color: '#444', fontSize: 9, marginTop: 1 }}>
-                    Выберите из БАЗЫ или нажмите ред.
-                  </Text>
-                )}
               </View>
-              {/* Mic-following indicator — shows when mic is on and lyrics have chords */}
-              {practiceLyrics && !lyricsEditMode && liveActive && lyricChordList.length > 0 && (
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 7, paddingVertical: 4,
-                  backgroundColor: '#00e67618', borderRadius: 8, marginRight: 4,
-                  borderWidth: 1, borderColor: '#00e67666' }}>
-                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: '#00e676' }} />
-                  <Text style={{ color: '#00e676', fontSize: 9, fontWeight: '700' }}>MIC</Text>
-                </View>
+              {immersiveLyrics && (
+                <TouchableOpacity onPress={() => setShowTextTools(v => !v)}
+                  style={{ flexDirection: 'row', gap: 5, padding: 6, alignItems: 'center', marginRight: 8 }}
+                  accessibilityLabel="Тональность и размер текста" accessibilityState={{ expanded: showTextTools }}>
+                  <Ionicons name="options-outline" size={17} color="#c6a9ff" />
+                  <Text style={{ color: '#c6a9ff', fontSize: 12 }}>{formatTransposeLabel(practiceTranspose)} · Aa</Text>
+                </TouchableOpacity>
               )}
-              <TouchableOpacity onPress={() => setLyricsEditMode(v => !v)}
+              <TouchableOpacity onPress={() => {
+                if (lyricsEditMode) parsePracticeInput(practiceSong?.chords ?? practiceChords.join(' '), practiceLyrics);
+                setLyricsEditMode(v => !v);
+              }}
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 4 }}>
                 <Ionicons name={lyricsEditMode ? 'eye-outline' : 'create-outline'} size={16} color="#666" />
                 <Text style={{ color: '#666', fontSize: 11 }}>{lyricsEditMode ? 'просмотр' : 'ред.'}</Text>
               </TouchableOpacity>
-              {immersiveLyrics && tabBarHidden && (
+              {immersiveLyrics && (
                 <TouchableOpacity
-                  onPress={() => setTabBarHidden(false)}
+                  onPress={() => setTabBarHidden(!tabBarHidden)}
                   hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
                   style={{ padding: 4, marginLeft: 2 }}
-                  accessibilityLabel="Показать вкладки приложения"
+                  accessibilityLabel={tabBarHidden ? 'Показать вкладки приложения' : 'Скрыть вкладки приложения'}
                 >
-                  <Ionicons name="apps-outline" size={20} color="#7c4dff" />
+                  <Ionicons name={tabBarHidden ? 'contract-outline' : 'expand-outline'} size={20} color="#7c4dff" />
                 </TouchableOpacity>
               )}
             </View>
 
-            {practiceLyricsDisplay && !lyricsEditMode ? (
+            {showTextTools && immersiveLyrics ? (
               <View style={styles.practiceTransposeRow}>
                 <TouchableOpacity
                   onPress={() => bumpPracticeTranspose(-1)}
@@ -3043,7 +3109,7 @@ export default function ChordsScreen() {
             <GestureScrollView
               ref={lyricsScrollRef}
               style={[styles.lyricsScroll, { flex: 1 }]}
-              contentContainerStyle={{ padding: 10, paddingBottom: Math.max(16, practiceDockHeight + 8) }}
+              contentContainerStyle={{ padding: 10, paddingBottom: 16 }}
               showsVerticalScrollIndicator
               scrollEnabled
               nestedScrollEnabled
@@ -3075,12 +3141,18 @@ export default function ChordsScreen() {
                       lineIdx={li}
                       activePosInLine={activePosInLine}
                       displayScale={practiceLyricsZoom}
-                      chordPressDelay={autoScroll ? 140 : 420}
+                      chordPressDelay={autoScroll ? 60 : 90}
                       onChordTap={onPracticeChordTap}
                     />
                   </View>
                 );
               })}
+              {onDemandAttribution ? (
+                <Text style={styles.identEmptyHint}>
+                  {onDemandAttribution.label}
+                  {onDemandAttribution.licenseNote ? ' · ' + onDemandAttribution.licenseNote : ''}
+                </Text>
+              ) : null}
             </GestureScrollView>
           ) : (
             <ScrollView style={[styles.lyricsScroll, { flex: 1 }]}
@@ -3088,57 +3160,15 @@ export default function ChordsScreen() {
               showsVerticalScrollIndicator={false}>
               <Ionicons name="musical-notes-outline" size={36} color="#3a3a55" />
               <Text style={[styles.lyricsEmptyText, { marginTop: 12 }]}>
-                {practiceContentHint ? 'Нет строк с аккордами' : 'Текст с аккордами'}
+                {practiceContentHint ? 'Текст с аккордами не загружен' : 'Добавьте слова к аккордам'}
               </Text>
-              <Text style={styles.lyricsEmptyHint} numberOfLines={6}>
-                {chordFetchLoading ? (
-                  practiceContentHint ?? 'Подгрузка таба…'
-                ) : (
-                  practiceContentHint ?? (
-                    practiceSong
-                      ? 'Выберите песню из БАЗЫ или вставьте текст (ред.).\nФормат: [Am]Слово [F]другое'
-                      : 'Выберите песню из базы (кнопка «База песен» вверху).'
-                  )
-                )}
+              <Text style={styles.lyricsEmptyHint}>
+                {practiceContentHint || 'Вставьте текст и укажите аккорды в скобках, например [Am]Слово.'}
               </Text>
-              {chordFetchLoading ? (
-                <View style={{ alignItems: 'center', paddingVertical: 8 }}>
-                  <ActivityIndicator size="small" color="#7c4dff" />
-                  {chordFetchProgressLabel(chordFetchProgress) ? (
-                    <Text style={{ color: '#888', fontSize: 12, marginTop: 6, textAlign: 'center' }}>
-                      {chordFetchProgressLabel(chordFetchProgress)}
-                    </Text>
-                  ) : null}
-                </View>
-              ) : null}
-              {practiceFetchHint ? (
-                <Text style={styles.lyricsEmptyFetchErr} numberOfLines={6}>
-                  {practiceFetchHint}
-                </Text>
-              ) : null}
-              {__DEV__ && practiceSong && needsOnDemandChordFetch(practiceSong) ? (
-                <Text style={styles.practiceFetchDevUrl} numberOfLines={2}>
-                  API: {effectiveChordFetchUrl(providerSettings) || 'не задан'}
-                </Text>
-              ) : null}
-              {onDemandAttribution ? (
-                <Text style={{ color: '#666', fontSize: 10, textAlign: 'center', marginTop: 8, paddingHorizontal: 12 }}>
-                  {onDemandAttribution.label}
-                  {onDemandAttribution.licenseNote ? ` · ${onDemandAttribution.licenseNote}` : ''}
-                </Text>
-              ) : null}
-              {practiceSong && needsOnDemandChordFetch(practiceSong) && autoChordFetchDone && !chordFetchLoading ? (
-                <TouchableOpacity
-                  style={[styles.lyricsEmptyBtn, { marginTop: 12, backgroundColor: '#1565c0' }]}
-                  onPress={openOnDemandChordFetchManual}
-                  disabled={chordFetchLoading}
-                >
-                  {chordFetchLoading ? (
-                    <ActivityIndicator color="#fff" size="small" />
-                  ) : (
-                    <Ionicons name="cloud-download-outline" size={16} color="#fff" />
-                  )}
-                  <Text style={styles.lyricsEmptyBtnText}>Подгрузить таб</Text>
+              {practiceSong && practiceContentHint ? (
+                <TouchableOpacity style={styles.lyricsEmptyBtn} onPress={() => void pickSong(practiceSong)}>
+                  <Ionicons name="refresh" size={16} color="#fff" />
+                  <Text style={styles.lyricsEmptyBtnText}>Повторить поиск</Text>
                 </TouchableOpacity>
               ) : null}
               <TouchableOpacity style={styles.lyricsEmptyBtn} onPress={() => setLyricsEditMode(true)}>
@@ -3163,7 +3193,6 @@ export default function ChordsScreen() {
           {/* ══ STATE A: Result found → full screen result view ══ */}
           {songResult ? (
             <ScrollView
-              ref={scrollRef}
               style={{ flex: 1 }}
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.resultPage}
@@ -3173,7 +3202,7 @@ export default function ChordsScreen() {
               <View style={styles.resultTopBar}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
                   <Ionicons name="checkmark-circle" size={18} color="#00e676" />
-                  <Text style={styles.resultFound}>НАЙДЕНО</Text>
+                  <Text style={styles.resultFound}>{lyricsLoading ? 'ПОИСК…' : libraryMatch || lyrics ? 'НАЙДЕНО' : 'НЕТ СОВПАДЕНИЙ'}</Text>
                 </View>
                 <TouchableOpacity onPress={clearIdentifyResult}
                   style={styles.resultNewSearchBtn}>
@@ -3213,11 +3242,11 @@ export default function ChordsScreen() {
                   onPress={openIdentifyInPractice}>
                   <Ionicons name="person" size={16} color="#ff9800" />
                   <Text style={[styles.chordsBtnText, { color: '#ff9800' }]}>
-                    {libraryMatch ? 'В практику с аккордами' : 'В практику'}
+                    {libraryMatch ? 'В практику с аккордами' : 'Искать в базе'}
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity style={[styles.chordsBtn, { backgroundColor: '#00e67618', borderColor: '#00e67655' }]}
-                  onPress={() => { void saveIdentifyToLibrary(); }}>
+                  disabled={lyricsLoading} onPress={() => { void saveIdentifyToLibrary(); }}>
                   <Ionicons name="bookmark-outline" size={16} color="#00e676" />
                   <Text style={[styles.chordsBtnText, { color: '#00e676' }]}>Сохранить в библиотеку</Text>
                 </TouchableOpacity>
@@ -3235,7 +3264,10 @@ export default function ChordsScreen() {
                 )}
               </View>
               {lyricsLoading ? (
-                <ActivityIndicator color="#555" size="large" style={{ marginTop: 24 }} />
+                <View style={styles.loadingBody}>
+                  <ActivityIndicator color="#b388ff" />
+                  <Text style={styles.loadingDetail}>Ищем текст песни…</Text>
+                </View>
               ) : identifyChordedLyrics ? (
                 lyricsSource === 'library' && libraryMatch && hasVerifiedPracticeLyrics(libraryMatch) ? (
                   <Text style={styles.identifyPlainLyrics}>
@@ -3264,7 +3296,7 @@ export default function ChordsScreen() {
                 ] as const).map(([src, icon, label, accent]) => (
                   <TouchableOpacity key={src}
                     style={[styles.identTab, identSource === src && { backgroundColor: accent + '22', borderColor: accent + '88' }]}
-                    onPress={() => { clearIdentifyHints(); setIdentSource(src); }}>
+                    onPress={() => { if (identSource !== src) { clearIdentifyResult(); setIdentSource(src); } }}>
                     <Ionicons name={icon as any} size={22} color={identSource === src ? accent : '#444'} />
                     <Text style={[styles.identTabText, identSource === src && { color: accent }]}>{label}</Text>
                   </TouchableOpacity>
@@ -3272,7 +3304,7 @@ export default function ChordsScreen() {
               </View>
 
               {/* Action area fills remaining space */}
-              <View style={styles.identActionArea}>
+              <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.identActionArea} keyboardShouldPersistTaps="handled">
 
                 {identSource === 'mic' && (
                   <>
@@ -3285,9 +3317,11 @@ export default function ChordsScreen() {
                     {isRecognizing ? (
                       <View style={styles.recProgressBig}>
                         <ActivityIndicator color="#7c4dff" size="large" />
-                        <Text style={styles.recSecsBig}>{recSecs} / 10 с</Text>
+                        <Text style={recSecs >= 10 ? styles.loadingStatus : styles.recSecsBig}>
+                          {recSecs >= 10 ? 'Сравниваем с каталогом…' : recSecs + ' / 10 с'}
+                        </Text>
                         <TouchableOpacity style={styles.cancelBtn}
-                          onPress={() => { if (timerRef.current) clearInterval(timerRef.current); stopRec(); setIsRecognizing(false); }}>
+                          onPress={cancelIdentify}>
                           <Text style={styles.cancelText}>Отмена</Text>
                         </TouchableOpacity>
                       </View>
@@ -3334,7 +3368,10 @@ export default function ChordsScreen() {
                       autoCapitalize="none" autoCorrect={false} keyboardType="url"
                       returnKeyType="search" onSubmitEditing={handleYouTube} />
                     {ytLoading ? (
-                      <ActivityIndicator color="#ff0000" />
+                      <View style={styles.recProgressBig}>
+                        <ActivityIndicator color="#ff5252" />
+                        <Text style={styles.loadingDetail}>Ищем песню по ссылке…</Text>
+                      </View>
                     ) : (
                       <TouchableOpacity style={[styles.identBtnBig, { backgroundColor: '#cc000099' }]}
                         onPress={handleYouTube} activeOpacity={0.8}>
@@ -3407,7 +3444,7 @@ export default function ChordsScreen() {
                   <Text style={[styles.identBtnBigText, { color: '#7c4dff' }]}>БАЗА ПЕСЕН (ПРАКТИКА)</Text>
                 </TouchableOpacity>
                 <Text style={styles.identFooter}>база офлайн · lyrics.ovh · табы авто</Text>
-              </View>
+              </ScrollView>
             </>
           )}
 
@@ -3416,35 +3453,21 @@ export default function ChordsScreen() {
 
       </View>
 
-      {/* Мик/REC: привязка к низу экрана Chords (контейнер), а не к внутренней колонке практики —
-          иначе при сбое flex-высоты остаётся пустая полоса между доком и нижними вкладками. */}
-      {mode === 'practice' && !showLibrary && (
-        <View
-          onLayout={e => {
-            const h = Math.round(e.nativeEvent.layout.height);
-            setPracticeDockHeight(prev => (Math.abs(prev - h) < 2 ? prev : h));
-          }}
-          style={[
-            styles.practiceToolbarDockBar,
-            styles.practiceToolbarDockFixed,
-            {
-              paddingBottom:
-                tabBarHidden && immersiveLyrics ? Math.max(6, insets.bottom) : 0,
-            },
-          ]}
-        >
+      {showPractice && (
+        <View style={[styles.practiceToolbarDockBar, { paddingBottom: tabBarHidden ? Math.max(6, insets.bottom) : 6 }]}>
           <TouchableOpacity
             style={[
               styles.mainBtnPracticeDock,
               pitchActive && styles.mainBtnStop,
               { flex: 1 },
             ]}
+            disabled={isPracticeRec || practicePreparing}
             onPress={pitchActive ? stopPitchDetection : startPitchDetection}
             activeOpacity={0.8}
           >
             <Ionicons name={pitchActive ? 'stop-circle' : 'mic-circle'} size={20} color="#fff" />
             <Text style={styles.mainBtnPracticeDockText}>
-              {pitchActive ? 'Выкл' : 'Mic'}
+              {isPracticeRec ? 'Идёт запись' : pitchActive ? 'Выкл' : 'Mic'}
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
@@ -3452,6 +3475,7 @@ export default function ChordsScreen() {
               styles.recBtnPracticeDock,
               isPracticeRec && styles.recBtnActive,
             ]}
+            disabled={practicePreparing}
             onPress={isPracticeRec ? stopPracticeRec : startPracticeRec}
             activeOpacity={0.8}
           >
@@ -3459,28 +3483,14 @@ export default function ChordsScreen() {
             <Text style={[styles.recBtnPracticeDockText, isPracticeRec && { color: '#ff5252' }]}>
               {isPracticeRec
                 ? `${Math.floor(practiceRecDur / 60)}:${(practiceRecDur % 60).toString().padStart(2, '0')}`
-                : 'REC'}
+                : practicePreparing ? '…' : 'REC'}
             </Text>
           </TouchableOpacity>
         </View>
       )}
 
-      {/* LIVE: нижний док как у практики — СТАРТ / В практику / сброс, список аккордов на flex:1 */}
       {mode === 'live' && (
-        <View
-          onLayout={e => {
-            const h = Math.round(e.nativeEvent.layout.height);
-            setLiveDockHeight(prev => (Math.abs(prev - h) < 2 ? prev : h));
-          }}
-          style={[
-            styles.practiceToolbarDockBar,
-            styles.practiceToolbarDockFixed,
-            {
-              paddingBottom:
-                tabBarHidden && immersiveLyrics ? Math.max(6, insets.bottom) : 0,
-            },
-          ]}
-        >
+        <View style={[styles.practiceToolbarDockBar, { flexDirection: 'column', alignItems: 'stretch', paddingBottom: 6 }]}>
           <View style={styles.liveDockRow}>
             <TouchableOpacity
               style={[styles.mainBtnPracticeDock, liveActive && styles.mainBtnStop, { flex: 1 }]}
@@ -3496,11 +3506,11 @@ export default function ChordsScreen() {
                 style={styles.liveDockSaveBtn}
                 onPress={() => {
                   const seq = segments.map(s => s.chord).join(' ');
-                  setPracticeInput(seq);
-                  parsePracticeInput(seq);
-                  setPracticeChordIdx(0);
-                  setPracticeLyrics('');
                   switchMode('practice');
+                  clearPracticeSelection();
+                  parsePracticeInput(seq);
+                  setPracticePage({ kind: 'song' });
+                  setShowPracticePanel(true);
                 }}
                 activeOpacity={0.8}
               >
@@ -3519,255 +3529,8 @@ export default function ChordsScreen() {
               </TouchableOpacity>
             )}
           </View>
-          <Text style={styles.liveDockHint}>Аккорд фиксируется после ~0.7 с стабильного звука</Text>
         </View>
       )}
-
-      {/* ── Song Library (in-tree overlay — Android Modal is a smaller window) ── */}
-      {showLibrary ? (
-        <View style={[styles.libOverlay, { paddingTop: 8, paddingBottom: Math.max(insets.bottom, 8) }]}>
-          <View style={styles.libModal}>
-          <View style={styles.libModalChrome} collapsable={false}>
-          {/* Header */}
-          <View style={styles.libHeader}>
-            <Pressable
-              style={styles.libHeaderTitleBlock}
-              onLongPress={() => { void openProviderSettings(); }}
-              delayLongPress={500}
-              accessibilityHint="Долгое нажатие — расширенные настройки источников"
-            >
-              <Text style={styles.libTitle}>БАЗА ПЕСЕН</Text>
-              <Text style={styles.libSubtitle} numberOfLines={1}>
-                {allSongs.length} песен ({userSongCount} своих)
-              </Text>
-              {libraryInitError ? (
-                <Text style={{ color: '#ff6b6b', fontSize: 11, marginTop: 6 }} numberOfLines={2}>
-                  {formatMetadataSyncError(new Error(libraryInitError))}
-                </Text>
-              ) : null}
-            </Pressable>
-            <View style={styles.libHeaderActions}>
-              <TouchableOpacity
-                onPress={() => { setShowBasicChordsModal(true); }}
-                style={styles.libHeaderIconBtn}
-                accessibilityRole="button"
-                accessibilityLabel="Справочник аккордов"
-              >
-                <Ionicons name="grid-outline" size={18} color="#ff9800" />
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => { void importChordProFile(true); }} style={styles.libHeaderImportBtn}>
-                <Ionicons name="document-text-outline" size={15} color="#00e676" />
-                <Text style={{ color: '#00e676', fontSize: 10, fontWeight: '700' }}>ИМПОРТ</Text>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => { void exportLibraryJson(); }} style={styles.libHeaderIconBtn}>
-                <Ionicons name="share-outline" size={20} color="#888" />
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => openAddSong()} style={styles.libHeaderAddBtn}>
-                <Ionicons name="add-circle-outline" size={16} color="#7c4dff" />
-                <Text style={{ color: '#7c4dff', fontSize: 11, fontWeight: '700' }}>ДОБАВИТЬ</Text>
-              </TouchableOpacity>
-            </View>
-            {practiceSong ? (
-            <TouchableOpacity onPress={() => setShowLibrary(false)} style={styles.libClose}>
-              <Ionicons name="close" size={24} color="#888" />
-            </TouchableOpacity>
-            ) : null}
-          </View>
-
-          {/* Search */}
-          <View style={styles.libSearchRow}>
-            <Ionicons name="search" size={16} color="#444" style={{ marginLeft: 10 }} />
-            <TextInput
-              style={styles.libSearchInput}
-              placeholder="Песня или исполнитель…"
-              placeholderTextColor="#333"
-              value={libSearch}
-              onChangeText={setLibSearch}
-              autoCorrect={false}
-              autoCapitalize="none"
-              returnKeyType="search"
-            />
-            {libSearch ? (
-              <Pressable
-                onPress={() => {
-                  setLibSearch('');
-                }}
-                hitSlop={12}
-                style={{ padding: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Очистить поиск"
-              >
-                <Ionicons name="close-circle" size={16} color="#444" />
-              </Pressable>
-            ) : null}
-          </View>
-
-          {/* Исполнители / песни + избранное / табы */}
-          <View style={styles.libFilterRow}>
-            <Pressable
-              onPress={() => {
-                setLibSearch('');
-                setLibBrowse('artists');
-                setLibArtistFilter(null);
-              }}
-              hitSlop={8}
-              style={[styles.libFilterPill, libBrowse === 'artists' && !libSearch.trim() && styles.libFilterPillBrowseActive]}
-            >
-              <Text style={[styles.libFilterPillText, libBrowse === 'artists' && !libSearch.trim() && styles.libFilterPillBrowseText]}>Исполнители</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                setLibSearch('');
-                setLibBrowse('songs');
-                setLibArtistFilter(null);
-              }}
-              hitSlop={8}
-              style={[styles.libFilterPill, libBrowse === 'songs' && !libSearch.trim() && !libArtistFilter && styles.libFilterPillBrowseActive]}
-            >
-              <Text style={[styles.libFilterPillText, libBrowse === 'songs' && !libSearch.trim() && !libArtistFilter && styles.libFilterPillBrowseText]}>Песни</Text>
-            </Pressable>
-            {libArtistFilter ? (
-              <Pressable onPress={() => setLibArtistFilter(null)} hitSlop={8} style={[styles.libFilterPill, styles.libFilterPillBrowseActive]}>
-                <Text style={[styles.libFilterPillText, styles.libFilterPillBrowseText]} numberOfLines={1}>← {libArtistFilter}</Text>
-              </Pressable>
-            ) : null}
-            <TouchableOpacity onPress={() => setLibFavOnly(v => !v)}
-              style={[styles.libFilterPill, libFavOnly && styles.libFilterPillActive]}>
-              <Text style={[styles.libFilterPillText, libFavOnly && styles.libFilterPillTextActive]}>⭐ Избранное</Text>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => setLibFullTabsOnly(v => !v)}
-              style={[styles.libFilterPill, libFullTabsOnly && styles.libFilterPillTabsActive]}>
-              <Text style={[styles.libFilterPillText, libFullTabsOnly && { color: '#00e676' }]}>ТАБЫ</Text>
-            </TouchableOpacity>
-            <Text style={styles.libCount}>{libCountLabel}</Text>
-          </View>
-          </View>
-
-          {/* Song list */}
-          <FlatList
-            style={styles.libList}
-            data={libListRows}
-            extraData={`${libBrowse}|${libArtistFilter ?? ''}|${libSearch}|${favorites.size}|${libFavOnly}|${libFullTabsOnly}`}
-            keyExtractor={item => item.id}
-            initialNumToRender={14}
-            maxToRenderPerBatch={10}
-            windowSize={7}
-            updateCellsBatchingPeriod={50}
-            removeClippedSubviews={Platform.OS === 'android'}
-            keyboardShouldPersistTaps="always"
-            keyboardDismissMode="on-drag"
-            ListFooterComponent={null}
-            contentContainerStyle={libListRows.length === 0 ? styles.libListEmptyContent : styles.libListContent}
-            ListEmptyComponent={
-              libSearch.trim() ? (
-                <Text style={styles.identEmptyHint}>
-                  {allSongs.length === 0
-                    ? 'Каталог ещё загружается… Подождите секунду и повторите.'
-                    : librarySearchEmptyHint()}
-                </Text>
-              ) : libFavOnly ? (
-                <Text style={styles.identEmptyHint}>
-                  {libraryInitError
-                    ? libraryInitError
-                    : allSongs.length === 0
-                      ? 'Каталог ещё загружается…'
-                      : libraryFavoritesEmptyHint()}
-                </Text>
-              ) : (
-                <Text style={styles.identEmptyHint}>
-                  {allSongs.length === 0 ? 'Каталог ещё загружается…' : 'Список пуст.'}
-                </Text>
-              )
-            }
-            renderItem={({ item }) => {
-              if (item.kind === 'artist') {
-                return (
-                  <TouchableOpacity
-                    style={styles.libItem}
-                    onPress={() => setLibArtistFilter(item.name)}
-                    activeOpacity={0.7}
-                  >
-                    <View style={[styles.libItemDot, { backgroundColor: '#7c4dff' }]} />
-                    <View style={styles.libItemInfo}>
-                      <Text style={styles.libItemTitle}>{item.name}</Text>
-                      <Text style={styles.libItemArtist}>
-                        {item.count} песен{item.tabCount > 0 ? ` · ${item.tabCount} таб.` : ''}
-                      </Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={18} color="#444" />
-                  </TouchableOpacity>
-                );
-              }
-              const song = item.song;
-              const diffColor = song.difficulty === 1 ? '#00e676' : song.difficulty === 2 ? '#ffeb3b' : '#ff5252';
-              const isFav = favorites.has(song.id);
-              const isCustom = song.id.startsWith('custom_');
-              const badge = songContentBadge(song);
-              const chordSnippet = song.chords?.trim() ?? '';
-              return (
-                <TouchableOpacity style={styles.libItem} onPress={() => pickSong(song)} activeOpacity={0.7}>
-                  <View style={[styles.libItemDot, { backgroundColor: diffColor }]} />
-                  <View style={styles.libItemInfo}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                      <Text style={styles.libItemTitle}>{song.title}</Text>
-                      {isCustom && <Text style={{ color: '#7c4dff', fontSize: 9, fontWeight: '800' }}>МОЯ</Text>}
-                    </View>
-                    <Text style={styles.libItemArtist}>{song.artist}</Text>
-                    {(() => {
-                      const label =
-                        badge === 'progression' && chordSnippet
-                          ? `прогр.: ${chordSnippet}`
-                          : chordSnippet || (badge === 'metadata' ? 'без аккордов' : '—');
-                      return (
-                        <Text
-                          style={[styles.libItemChords, !chordSnippet && styles.libItemChordsMuted]}
-                          numberOfLines={1}
-                        >
-                          {label}
-                        </Text>
-                      );
-                    })()}
-                  </View>
-                  <View style={styles.libItemRight}>
-                    <Text
-                      style={[
-                        styles.libItemHasLyrics,
-                        badge === 'chords' && { color: '#00e676' },
-                      ]}
-                    >
-                      {songContentBadgeLabel(badge)}
-                    </Text>
-                    <Text style={styles.libItemGenre}>{song.genre}</Text>
-                    {song.bpm ? <Text style={styles.libItemBpm}>{song.bpm} BPM</Text> : null}
-                    {song.key ? <Text style={styles.libItemKey}>{song.key}</Text> : null}
-                  </View>
-                  <TouchableOpacity onPress={() => toggleFavorite(song.id)} style={{ padding: 6 }}
-                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
-                    <Ionicons name={isFav ? 'star' : 'star-outline'} size={18}
-                      color={isFav ? '#ff9800' : '#333'} />
-                  </TouchableOpacity>
-                  {isCustom && (
-                    <View style={{ flexDirection: 'row', gap: 2 }}>
-                      <TouchableOpacity onPress={() => openAddSong(song)} style={{ padding: 6 }}
-                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
-                        <Ionicons name="create-outline" size={16} color="#555" />
-                      </TouchableOpacity>
-                      <TouchableOpacity onPress={() => Alert.alert('Удалить?', song.title, [
-                        { text: 'Отмена' },
-                        { text: 'Удалить', style: 'destructive', onPress: () => deleteCustomSong(song.id) },
-                      ])} style={{ padding: 6 }}
-                        hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
-                        <Ionicons name="trash-outline" size={16} color="#c0392b" />
-                      </TouchableOpacity>
-                    </View>
-                  )}
-                </TouchableOpacity>
-              );
-            }}
-          />
-          </View>
-        </View>
-      ) : null}
 
       {/* ── Provider settings ── */}
       <Modal visible={showProviderSettings} animationType="fade" transparent onRequestClose={() => setShowProviderSettings(false)}>
@@ -4223,7 +3986,7 @@ export default function ChordsScreen() {
 
       {/* ── Add / Edit Song Modal ── */}
       <Modal visible={showAddSong} animationType="slide" presentationStyle="fullScreen" onRequestClose={() => setShowAddSong(false)}>
-        <View style={[styles.libModal, { paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, 8) }]}>
+        <View style={[styles.libraryPage, { paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, 8) }]}>
           <View style={styles.libHeader}>
             <Text style={[styles.libTitle, { flex: 1, minWidth: 0 }]}>{editingSong ? 'РЕДАКТИРОВАТЬ' : 'ДОБАВИТЬ ПЕСНЮ'}</Text>
             <TouchableOpacity onPress={() => setShowAddSong(false)} style={styles.libClose}>
@@ -4363,7 +4126,7 @@ export default function ChordsScreen() {
       </Modal>
 
       <Modal visible={showBasicChordsModal} animationType="slide" presentationStyle="fullScreen" onRequestClose={() => setShowBasicChordsModal(false)}>
-        <View style={[styles.libModal, { paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, 8) }]}>
+        <View style={[styles.libraryPage, { paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, 8) }]}>
           <View style={styles.libHeader}>
             <View style={styles.libHeaderTitleBlock}>
               <Text style={styles.libTitle}>СПРАВОЧНИК</Text>
@@ -4419,10 +4182,10 @@ export default function ChordsScreen() {
       </Modal>
 
       {/* Hidden engine WebView — baseUrl required for getUserMedia on Android */}
-      <WebView
+      <WebView<object>
         ref={wvRef}
         source={{ html: ENGINE_HTML, baseUrl: 'https://localhost' }}
-        style={styles.hiddenWV}
+        containerStyle={styles.hiddenWV}
         pointerEvents="none"
         onMessage={handleWVMessage}
         onLoadEnd={handleWVLoad}
@@ -4432,25 +4195,20 @@ export default function ChordsScreen() {
         originWhitelist={['*']}
       />
     </View>
-    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  screenFill: { flex: 1, minHeight: 0, width: '100%' },
-  /** relative — абсолютный док практики (Мик/REC) позиционируется от низа этого контейнера */
   container:  { flex: 1, minHeight: 0, backgroundColor: '#0a0a0f', position: 'relative' },
   /** Шапка + режимы — без модалок/WebView как соседей во flex (иначе снизу «пустая зона» до таб-бара) */
   mainScreenColumn: { flex: 1, minHeight: 0, flexDirection: 'column' },
-  header:     { flexShrink: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, marginBottom: 8 },
-  title:      { color: '#888', fontSize: 13, letterSpacing: 3, textTransform: 'uppercase', fontWeight: '600' },
-  devBuildText: { color: '#333', fontSize: 9, fontWeight: '700', marginTop: 2 },
-  modePills:  { flexDirection: 'row', gap: 5 },
-  pill:       { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 20, borderWidth: 1, borderColor: '#333' },
+  header: { flexShrink: 0, paddingHorizontal: 12, marginBottom: 10 },
+  modePills: { flexDirection: 'row', gap: 5 },
+  pill: { flex: 1, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 4, paddingVertical: 10, borderRadius: 12, borderWidth: 1, borderColor: '#292933' },
   pillActive: { backgroundColor: '#ff9800', borderColor: '#ff9800' },
-  pillText:   { color: '#555', fontSize: 9, fontWeight: '700', letterSpacing: 0.5 },
+  pillText:   { color: '#b3b3c5', fontSize: 10, fontWeight: '700', letterSpacing: 0.5 },
   pillTextActive: { color: '#0a0a0f' },
-  hiddenWV:    { position: 'absolute', left: -9999, top: 0, width: 1, height: 1, opacity: 0, zIndex: -1 },
+  hiddenWV:    { flex: 0, position: 'absolute', left: -9999, top: 0, width: 1, height: 1, opacity: 0, zIndex: -1 },
   liveErrorCard: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#ff525211', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#ff525244' },
   liveErrorText: { flex: 1, color: '#ff5252', fontSize: 12, lineHeight: 18 },
 
@@ -4545,7 +4303,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#2a2a38',
   },
-  liveDockHint: { color: '#444', fontSize: 9, textAlign: 'center', marginTop: 6, lineHeight: 13 },
   liveSeqHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, borderBottomWidth: 1, borderColor: '#1a1a24' },
   liveSeqTitle:  { color: '#555', fontSize: 9, letterSpacing: 2, fontWeight: '700' },
   liveSegEmpty:  { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 10 },
@@ -4586,6 +4343,8 @@ const styles = StyleSheet.create({
   },
   practiceBarBtnIconActive: { backgroundColor: '#9575ff', borderColor: '#fff7' },
   practiceBarBtnRef: {
+    width: 44,
+    justifyContent: 'center',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
@@ -4596,7 +4355,6 @@ const styles = StyleSheet.create({
     borderColor: '#ff980066',
     minHeight: 46,
   },
-  practiceBarBtnRefText: { color: '#ff9800', fontSize: 11, fontWeight: '800', letterSpacing: 0.3 },
 
   instrumentModalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)' },
   instrumentModalCenter: { flex: 1, justifyContent: 'center', paddingHorizontal: 14 },
@@ -4669,21 +4427,11 @@ const styles = StyleSheet.create({
   basicChordKind: { color: '#666', fontSize: 11, fontWeight: '700', marginTop: 2 },
 
   lyricsScroll: { flex: 1, backgroundColor: '#0a0a0f' },
-  /** Колонка практики: верх + текст; Мик/REC вынесен в container (абсолют снизу экрана). */
-  practiceRootColumn: {
-    flex: 1,
-    minHeight: 0,
-    flexDirection: 'column',
-  },
-  /** D: при загруженном тексте — flex:1 + minHeight, чтобы полоска текста не сжималась в «ленточку» */
-  practiceLyricsStack: {
-    flex: 1,
-    minHeight: 0,
-    flexBasis: 0,
-    flexGrow: 1,
-    flexDirection: 'column',
-  },
+  practiceRootColumn: { flex: 1, minHeight: 0 },
+  practiceToolsScroll: { flexGrow: 0, flexShrink: 1, maxHeight: '40%' },
+  practiceLyricsStack: { flex: 1, minHeight: 0 },
   practiceToolbarDockBar: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -4692,14 +4440,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#0a0a0f',
     borderTopWidth: 1,
     borderColor: '#1a1a24',
-  },
-  practiceToolbarDockFixed: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    zIndex: 20,
-    elevation: 8,
   },
   /** Мик в доке практики — без огромного padding:14 от live-экрана */
   mainBtnPracticeDock: {
@@ -4735,30 +4475,6 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: '#1e1e28',
     backgroundColor: '#0d0d14',
-  },
-  practiceFetchDevUrl: {
-    color: '#5a5a78',
-    fontSize: 9,
-    textAlign: 'center',
-    marginTop: 4,
-    paddingHorizontal: 12,
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
-  lyricsEmptyFetchErr: {
-    color: '#ff9800',
-    fontSize: 11,
-    textAlign: 'center',
-    marginTop: 10,
-    paddingHorizontal: 16,
-    lineHeight: 16,
-  },
-  practiceFetchHint: {
-    color: '#888',
-    fontSize: 10,
-    textAlign: 'center',
-    paddingHorizontal: 10,
-    paddingBottom: 4,
-    lineHeight: 14,
   },
   practiceChordNavArrow: { paddingHorizontal: 4, paddingVertical: 4 },
   practiceChordPillsScroll: { flex: 1 },
@@ -4942,10 +4658,10 @@ const styles = StyleSheet.create({
   },
   practiceAutoScrollBpmBtnText: { color: '#ccc', fontSize: 22, fontWeight: '700', lineHeight: 24 },
   practiceAutoScrollBpmValue: { color: '#fff', fontSize: 17, fontWeight: '800', minWidth: 36, textAlign: 'center' },
-  lyricsPanelTitle: { color: '#555', fontSize: 9, letterSpacing: 2, fontWeight: '700' },
+  lyricsPanelTitle: { color: '#a5a5b8', fontSize: 9, letterSpacing: 2, fontWeight: '700' },
   lyricsEmpty: { flexGrow: 1, flexShrink: 1, flexBasis: 0, alignItems: 'center', justifyContent: 'center', padding: 28, gap: 10 },
   lyricsEmptyText: { color: '#888', fontSize: 15, fontWeight: '700', textAlign: 'center' },
-  lyricsEmptyHint: { color: '#555', fontSize: 12, textAlign: 'center', lineHeight: 18 },
+  lyricsEmptyHint: { color: '#a7a7bd', fontSize: 12, textAlign: 'center', lineHeight: 18 },
   lyricsEmptyBtn: { flexDirection: 'row', gap: 6, alignItems: 'center', backgroundColor: '#1e1e28', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 9, marginTop: 6 },
   lyricsEmptyBtnText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   lyricsImportBtn:  { color: '#ff9800', fontSize: 10 },
@@ -4962,7 +4678,7 @@ const styles = StyleSheet.create({
   identTabRow:  { flexDirection: 'row', borderBottomWidth: 1, borderColor: '#1e1e28', backgroundColor: '#0d0d14' },
   identTab:     { flex: 1, alignItems: 'center', gap: 3, paddingVertical: 10, borderRightWidth: 1, borderColor: '#1e1e28', borderWidth: 1, borderTopWidth: 0, borderBottomWidth: 0, borderLeftWidth: 0 },
   identTabText: { color: '#444', fontSize: 10, fontWeight: '700' },
-  identActionArea:  { flex: 1, alignItems: 'stretch', justifyContent: 'flex-start', gap: 14, paddingHorizontal: 0, paddingBottom: 20, minWidth: 0 },
+  identActionArea:  { flexGrow: 1, alignItems: 'stretch', justifyContent: 'flex-start', gap: 14, paddingHorizontal: 0, paddingBottom: 20, minWidth: 0 },
   identCatalogPanel: {
     flexShrink: 0,
     width: '100%',
@@ -5109,7 +4825,7 @@ const styles = StyleSheet.create({
   lyricsSourceTag: { color: '#444', fontSize: 9, fontWeight: '700', marginLeft: 'auto' as const },
   resultLyricsText: { color: '#aaa', fontSize: 14, lineHeight: 24 },
   lyricsLabel:      { color: '#444', fontSize: 9, letterSpacing: 2, fontWeight: '700' },
-  identifyLyricsEmpty: { color: '#333', fontSize: 13, fontStyle: 'italic', marginTop: 12 },
+  identifyLyricsEmpty: { color: '#a7a7bd', fontSize: 13, fontStyle: 'italic', marginTop: 12 },
   identifyPlainLyrics: { color: '#bbb', fontSize: 14, lineHeight: 22, marginTop: 8 },
   identHintsPanel: {
     width: '100%',
@@ -5141,16 +4857,12 @@ const styles = StyleSheet.create({
   libBtn:      { flexDirection: 'row', alignItems: 'center', gap: 3, backgroundColor: '#7c4dff22', paddingHorizontal: 8, paddingVertical: 6, borderRadius: 10, borderWidth: 1, borderColor: '#7c4dff44' },
   libBtnText:  { color: '#7c4dff', fontSize: 9, fontWeight: '800' },
 
-  /* Song Library — full-screen overlay (not RN Modal) */
-  libOverlay: {
-    ...StyleSheet.absoluteFill,
-    zIndex: 40,
-    elevation: 40,
-    backgroundColor: '#0a0a0f',
-    flexDirection: 'column',
-  },
-  libModal:    { flex: 1, minHeight: 0, backgroundColor: '#0a0a0f' },
-  libModalChrome: { flexShrink: 0, zIndex: 4, elevation: 12, backgroundColor: '#0a0a0f' },
+  loadingBody: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
+  loadingTitle: { color: '#fff', fontSize: 21, fontWeight: '700', textAlign: 'center', marginTop: 18 },
+  loadingDetail: { color: '#b3b3c5', fontSize: 14, marginTop: 6 },
+  loadingStatus: { color: '#c6a9ff', fontSize: 15, marginVertical: 18, textAlign: 'center' },
+  libraryPage: { flex: 1, minHeight: 0, backgroundColor: '#0a0a0f' },
+  libraryControls: { flexShrink: 0 },
   libHeader:   {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -5167,30 +4879,8 @@ const styles = StyleSheet.create({
   libHeaderTitleBlock: { flex: 1, minWidth: 140 },
   libHeaderActions: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 },
   libHeaderIconBtn: { padding: 8 },
-  libHeaderImportBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#00e67618',
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: '#00e67644',
-  },
-  libHeaderAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#7c4dff22',
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: '#7c4dff44',
-  },
   libTitle:    { color: '#7c4dff', fontSize: 13, fontWeight: '900', letterSpacing: 3 },
-  libSubtitle: { color: '#333', fontSize: 11, marginTop: 2, marginBottom: 2 },
+  libSubtitle: { color: '#9797ab', fontSize: 11, marginTop: 2, marginBottom: 2 },
   libClose:    { position: 'absolute', right: 12, top: 2 },
 
   libSearchRow:  {
@@ -5216,18 +4906,21 @@ const styles = StyleSheet.create({
   libFilterPillActive: { backgroundColor: '#ff9800', borderColor: '#ff9800' },
   libFilterPillTabsActive: { borderColor: '#00e67655', backgroundColor: '#00e67612' },
   libFilterPillBrowseActive: { borderColor: '#7c4dff55', backgroundColor: '#7c4dff18' },
-  libFilterPillText: { color: '#555', fontSize: 11, fontWeight: '600' },
+  libFilterPillText: { color: '#b3b3c5', fontSize: 11, fontWeight: '600' },
   libFilterPillTextActive: { color: '#0a0a0f', fontWeight: '800' },
   libFilterPillBrowseText: { color: '#b388ff', fontWeight: '800' },
 
   libLegend:   { flexShrink: 0, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 4 },
-  libList:     { flex: 1, minHeight: 0 },
+  libList:     { flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 0 },
   libListContent: { paddingBottom: 24 },
   libListEmptyContent: { flexGrow: 1, paddingBottom: 24 },
   libFormScroll: { flex: 1, minHeight: 0 },
   libDot:      { fontSize: 10 },
   libLegText:  { color: '#444', fontSize: 10, marginRight: 6 },
-  libCount:    { color: '#444', fontSize: 11, marginLeft: 'auto' },
+  libSyncBox: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4 },
+  libSyncText: { color: '#b388ff', fontSize: 13, fontWeight: '700', marginBottom: 6 },
+  libSyncTrack: { height: 6, borderRadius: 3, backgroundColor: '#1e1e28', overflow: 'hidden' },
+  libSyncFill: { height: 6, borderRadius: 3, backgroundColor: '#7c4dff' },
 
   libItem:      { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12, paddingHorizontal: 14, borderBottomWidth: 1, borderColor: '#111118' },
   libItemDot:   { width: 8, height: 8, borderRadius: 4, flexShrink: 0 },

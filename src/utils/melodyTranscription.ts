@@ -44,11 +44,7 @@ const TRANSCRIPTION = {
   /** Small vibrato hops still need 2 frames; leaps split on the first frame. */
   transitionConfirmFrames: 2,
   immediateLeapSemitones: 1.5,
-  /** Floor only for 1-frame leftovers — 2-frame 8ths (~110 ms) must survive. */
-  minSegmentMs: 70,
-  silenceGapMs: 220,
-  /** Bridge brief dropouts between two sung regions (portamento / breath). */
-  voicedBridgeGapMs: 130,
+  silenceGapMs: 125,
   mergeSameMidiGapMs: 80,
   mergeSameMidiMaxCents: 55,
   shortFragmentMs: 90,
@@ -68,7 +64,7 @@ const TRANSCRIPTION = {
 
 /** Contour / transcription voiced gate. */
 export function isVoicedFrame(f: PitchFrame): boolean {
-  if (f.freq == null || f.midi == null) return false;
+  if (f.freq == null || f.midi == null || !Number.isFinite(f.freq) || !Number.isFinite(f.midi)) return false;
   if (f.freq < PITCH_FRAME_RING.freqMin || f.freq > PITCH_FRAME_RING.freqMax) return false;
   if (f.rms < TRANSCRIPTION.minRms) return false;
   if (f.yinConfidence != null && f.yinConfidence > TRANSCRIPTION.maxYin) return false;
@@ -77,41 +73,11 @@ export function isVoicedFrame(f: PitchFrame): boolean {
 
 /** Melody pitch chart — slightly softer than contour (continuous trace on glides). */
 export function isChartVoicedFrame(f: PitchFrame): boolean {
-  if (f.freq == null || f.midi == null) return false;
+  if (f.freq == null || f.midi == null || !Number.isFinite(f.freq) || !Number.isFinite(f.midi)) return false;
   if (f.freq < PITCH_FRAME_RING.freqMin || f.freq > PITCH_FRAME_RING.freqMax) return false;
   if (f.rms < TRANSCRIPTION.chartMinRms) return false;
   if (f.yinConfidence != null && f.yinConfidence > TRANSCRIPTION.chartMaxYin) return false;
   return true;
-}
-
-function isBridgeCandidate(f: PitchFrame): boolean {
-  if (f.freq == null || f.midi == null) return false;
-  if (f.freq < PITCH_FRAME_RING.freqMin || f.freq > PITCH_FRAME_RING.freqMax) return false;
-  return f.rms >= TRANSCRIPTION.chartMinRms;
-}
-
-/** Include short unvoiced gaps between sung regions so glides are not empty. */
-function expandVoicedFrames(frames: PitchFrame[]): PitchFrame[] {
-  const strictIdx: number[] = [];
-  frames.forEach((f, i) => {
-    if (isVoicedFrame(f)) strictIdx.push(i);
-  });
-  if (strictIdx.length === 0) return [];
-
-  const keep = new Set<number>();
-  for (let k = 0; k < strictIdx.length; k++) {
-    const i = strictIdx[k];
-    keep.add(i);
-    if (k === 0) continue;
-    const prevI = strictIdx[k - 1];
-    const gap = frames[i].t - frames[prevI].t;
-    if (gap > TRANSCRIPTION.voicedBridgeGapMs) continue;
-    for (let j = prevI + 1; j < i; j++) {
-      if (isBridgeCandidate(frames[j])) keep.add(j);
-    }
-  }
-
-  return frames.filter((_, i) => keep.has(i));
 }
 
 function frameConfidence(f: PitchFrame): number {
@@ -157,12 +123,11 @@ function withSmoothedMidi(frame: PitchFrame, midi: number): PitchFrame {
 function smoothVoicedFrames(voiced: PitchFrame[]): PitchFrame[] {
   if (voiced.length < 3) return voiced;
   return voiced.map((frame, i) => {
-    const start = Math.max(0, i - 1);
-    const end = Math.min(voiced.length, i + 2);
-    const window = voiced.slice(start, end).map(f => f.midi!).filter(m => m != null);
-    const med = median(window);
-    // Keep leaps: 3-frame median otherwise smears a 1–2 frame passing note into neighbors.
-    if (Math.abs(frame.midi! - med) >= TRANSCRIPTION.pitchJumpSemitones) return frame;
+    if (!i || i === voiced.length - 1) return frame;
+    const before = voiced[i - 1].midi!, after = voiced[i + 1].midi!;
+    // Repair a single spike between matching neighbors. Two-frame notes survive.
+    if (Math.abs(before - after) > 0.55) return frame;
+    const med = median([before, frame.midi!, after]);
     return withSmoothedMidi(frame, med);
   });
 }
@@ -198,25 +163,17 @@ function splitRawSegments(voiced: PitchFrame[]): RawSegment[] {
   let currentOnset = false;
   let peak = voiced[0].rms;
   let released = false;
+  let trough = Infinity;
 
   for (let i = 1; i < voiced.length; i++) {
     const prev = voiced[i - 1];
     const cur = voiced[i];
-    const gap = cur.t - prev.t;
-    const med = segmentMedianMidiFloat(current);
+    const med = segmentMedianMidiFloat(current.slice(-9));
     const semiJump = Math.abs(cur.midi! - med);
 
     peak = Math.max(cur.rms, peak * TRANSCRIPTION.onsetPeakDecay);
     if (cur.rms < peak * TRANSCRIPTION.onsetReleaseRatio) released = true;
-
-    if (gap >= TRANSCRIPTION.silenceGapMs) {
-      segments.push({ frames: current, onsetStart: currentOnset });
-      current = [cur];
-      currentOnset = false;
-      peak = cur.rms;
-      released = false;
-      continue;
-    }
+    if (released) trough = Math.min(trough, cur.rms);
 
     if (
       semiJump >= TRANSCRIPTION.pitchJumpSemitones
@@ -227,6 +184,7 @@ function splitRawSegments(voiced: PitchFrame[]): RawSegment[] {
       currentOnset = false;
       peak = cur.rms;
       released = false;
+      trough = Infinity;
       continue;
     }
 
@@ -236,7 +194,7 @@ function splitRawSegments(voiced: PitchFrame[]): RawSegment[] {
       released
       && semiJump < TRANSCRIPTION.pitchJumpSemitones
       && cur.rms > peak * TRANSCRIPTION.onsetAttackRatio
-      && cur.rms > prev.rms
+      && cur.rms > trough * 1.55 && cur.rms > prev.rms
       && segDurMs >= TRANSCRIPTION.onsetMinRepeatMs;
 
     if (reAttack) {
@@ -245,6 +203,7 @@ function splitRawSegments(voiced: PitchFrame[]): RawSegment[] {
       currentOnset = true;
       peak = cur.rms;
       released = false;
+      trough = Infinity;
       continue;
     }
 
@@ -368,18 +327,14 @@ function refineRawSegments(raw: RawSegment[]): RawSegment[] {
 }
 
 function estimateFrameStepMs(frames: PitchFrame[]): number {
-  if (frames.length < 2) return 65;
-  const gaps = frames.slice(1).map((f, i) => f.t - frames[i].t).filter(g => g > 15 && g < 180);
-  if (gaps.length === 0) return 65;
-  return Math.max(45, Math.min(110, median(gaps)));
+  const gaps = frames.slice(1).map((f, i) => f.t - frames[i].t).filter(g => g >= 8 && g < 125);
+  return gaps.length ? median(gaps) : 24;
 }
 
-function fitSegment(frames: PitchFrame[]): TranscribedNoteSegment | null {
-  if (frames.length === 0) return null;
+function fitSegment(frames: PitchFrame[], step: number, boundary: number): TranscribedNoteSegment {
   const startMs = frames[0].t;
-  const endMs = frames[frames.length - 1].t + estimateFrameStepMs(frames);
+  const endMs = Math.min(boundary, frames[frames.length - 1].t + step);
   const durationMs = endMs - startMs;
-  if (durationMs < TRANSCRIPTION.minSegmentMs && frames.length < 2) return null;
 
   const midiFloatMedian = segmentMedianMidiFloat(frames);
   const midi = Math.round(midiFloatMedian);
@@ -407,29 +362,52 @@ function fitSegment(frames: PitchFrame[]): TranscribedNoteSegment | null {
  * Contour-based note extraction from pitch frame ring (MVP 1).
  */
 export function transcribeFromPitchFrames(frames: PitchFrame[]): TranscriptionResult {
-  const voiced = smoothVoicedFrames(expandVoicedFrames(frames));
-  if (voiced.length === 0) {
-    return { segments: [], voicedFrameCount: 0, confidence: 0 };
-  }
-
-  const split = refineRawSegments(splitRawSegments(voiced));
+  const step = estimateFrameStepMs(frames);
   const segments: TranscribedNoteSegment[] = [];
+  let voicedCount = 0;
+  let phrase: PitchFrame[] = [];
+  let gapStart: number | null = null;
+  let lastTime = -Infinity;
 
-  for (const raw of split) {
-    // Drop only true 1-frame glitches; keep genuine fast notes (≥2 frames).
-    if (raw.frames.length < 2) continue;
-    const seg = fitSegment(raw.frames);
-    if (seg) segments.push(seg);
+  function finishPhrase(end: number) {
+    if (phrase.length >= 2) {
+      const split = refineRawSegments(splitRawSegments(smoothVoicedFrames(phrase)))
+        .filter(group => group.frames.length >= 2);
+      split.forEach(({ frames: group }, i) => {
+        segments.push(fitSegment(group, step, split[i + 1]?.frames[0].t ?? end));
+      });
+    }
+    phrase = [];
+    gapStart = null;
   }
+
+  for (const f of frames) {
+    if (!Number.isFinite(f.t) || f.t <= lastTime) continue;
+    lastTime = f.t;
+    if (!isVoicedFrame(f)) {
+      if (phrase.length) gapStart ??= f.t;
+      continue;
+    }
+    const prev = phrase[phrase.length - 1];
+    // Allow one missed analysis hop. Never smooth or merge across a rest.
+    if (prev && (f.t - prev.t >= TRANSCRIPTION.silenceGapMs ||
+        (gapStart != null && f.t - gapStart >= Math.max(38, step * 1.6)))) {
+      finishPhrase(gapStart ?? f.t);
+    }
+    gapStart = null;
+    voicedCount++;
+    phrase.push(f);
+  }
+  finishPhrase(gapStart ?? Infinity);
 
   const confidences = segments.map(s => s.confidenceMean);
   const avgConf = confidences.length ? mean(confidences) : 0;
-  const coverage = voiced.length / Math.max(frames.length, 1);
+  const coverage = voicedCount / Math.max(frames.length, 1);
   const confidence = Math.round(avgConf * (0.7 + 0.3 * coverage) * 100) / 100;
 
   return {
     segments,
-    voicedFrameCount: voiced.length,
+    voicedFrameCount: voicedCount,
     confidence,
   };
 }
@@ -442,50 +420,6 @@ export function isTranscriptionConfidenceOk(result: TranscriptionResult): boolea
     return result.confidence >= 0.2 && result.segments[0].frameCount >= 3;
   }
   return result.confidence >= 0.25;
-}
-
-/** Hop between melodyMidi samples — keep in sync with `extractMelodyMidi` in snippetAnalyzerHtml. */
-export const SNIPPET_MELODY_HOP_MS = 280;
-
-/** Snippet / НАЙТИ hum contour (midi only) → timed segments for strip + staff. */
-export function segmentsFromMelodyMidi(
-  melodyMidi: number[],
-  opts?: { hopMs?: number },
-): TranscriptionResult {
-  const hopMs = opts?.hopMs ?? SNIPPET_MELODY_HOP_MS;
-  const midiNotes = melodyMidi
-    .map(m => Math.round(m))
-    .filter(m => m >= 36 && m <= 96);
-  if (midiNotes.length === 0) {
-    return { segments: [], voicedFrameCount: 0, confidence: 0 };
-  }
-  const noteDurMs = Math.max(120, Math.round(hopMs * 0.92));
-  const segments: TranscribedNoteSegment[] = midiNotes.map((midi, i) => {
-    const startMs = i * hopMs;
-    const endMs = startMs + noteDurMs;
-    const noteIdx = ((midi % 12) + 12) % 12;
-    const octave = Math.floor(midi / 12) - 1;
-    const freqMedian = 440 * 2 ** ((midi - 69) / 12);
-    return {
-      startMs,
-      endMs,
-      durationMs: noteDurMs,
-      midi,
-      midiFloatMedian: midi,
-      freqMedian,
-      noteName: NOTE_NAMES[noteIdx],
-      octave,
-      centsMean: 0,
-      confidenceMean: 0.55,
-      frameCount: Math.max(1, Math.round(noteDurMs / 20)),
-    };
-  });
-  const avgConf = mean(segments.map(s => s.confidenceMean));
-  return {
-    segments,
-    voicedFrameCount: segments.length,
-    confidence: Math.round(avgConf * 100) / 100,
-  };
 }
 
 /** Map basic-pitch server notes → MelodyScreen segments (no fake fill). */

@@ -1,6 +1,7 @@
 import { setAudioModeAsync } from 'expo-audio';
 
 export type LegacyAudioMode = {
+  allowsBackgroundRecording?: boolean;
   allowsRecordingIOS?: boolean;
   allowsRecording?: boolean;
   playsInSilentModeIOS?: boolean;
@@ -22,8 +23,26 @@ function interruptionOf(mode: LegacyAudioMode): 'doNotMix' | 'duckOthers' | 'mix
   return 'doNotMix';
 }
 
+// The native session is global. Changing to playback while preparing a recorder
+// can detach its Android service or disable the iOS microphone.
+let captureOwner: object | null = null;
+
+export function claimCapture(owner: object) {
+  if (captureOwner) throw new Error('Микрофон уже занят записью. Сначала остановите её.');
+  captureOwner = owner;
+}
+
+export function releaseCapture(owner: object) {
+  if (captureOwner === owner) captureOwner = null;
+}
+
+export function captureInProgress() {
+  return captureOwner !== null;
+}
+
 /** Map expo-av session keys onto expo-audio setAudioModeAsync. */
-export async function setMappedAudioModeAsync(mode: LegacyAudioMode): Promise<void> {
+export async function setMappedAudioModeAsync(mode: LegacyAudioMode, owner?: object): Promise<void> {
+  if (captureOwner && owner !== captureOwner) return;
   const allowsRecording = mode.allowsRecording ?? mode.allowsRecordingIOS ?? false;
   await setAudioModeAsync({
     allowsRecording,
@@ -31,7 +50,7 @@ export async function setMappedAudioModeAsync(mode: LegacyAudioMode): Promise<vo
     shouldPlayInBackground: mode.shouldPlayInBackground ?? mode.staysActiveInBackground ?? false,
     interruptionMode: interruptionOf(mode),
     shouldRouteThroughEarpiece: mode.shouldRouteThroughEarpiece ?? mode.playThroughEarpieceAndroid ?? false,
-    allowsBackgroundRecording: allowsRecording,
+    allowsBackgroundRecording: allowsRecording && mode.allowsBackgroundRecording === true,
   });
 }
 

@@ -2,7 +2,11 @@ import { getSongById } from '../db/songLibrary';
 import { normalizeSearchText } from '../utils/searchNormalize';
 import { compareSearchHits, scoreSongAgainstQuery } from '../utils/searchScore';
 
-import { getBundledMetadataChunks, METADATA_BUNDLED_TOTAL_HINT } from './bundledChunks';
+import {
+  getBundledMetadataChunk,
+  getBundledMetadataChunkCount,
+  METADATA_BUNDLED_TOTAL_HINT,
+} from './bundledChunks';
 import { getMetadataTrackCount, type MetadataSearchHit } from './metadataDb';
 import { searchMetadataTracks } from './metadataDb';
 import { isBundledMetadataSeeded } from './metadataSync';
@@ -36,7 +40,10 @@ export async function searchBundledMetadata(
   const hits: MetadataSearchHit[] = [];
   const candidateCap = (offset + limit) * 4;
 
-  for (const chunk of getBundledMetadataChunks()) {
+  const chunkCount = getBundledMetadataChunkCount();
+  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+    const chunk = getBundledMetadataChunk(chunkIndex);
+    if (!chunk) continue;
     const artistBoostIds = new Set<string>();
     for (const a of chunk.artists ?? []) {
       const { score, kind } = scoreSongAgainstQuery(q, '', a.name);

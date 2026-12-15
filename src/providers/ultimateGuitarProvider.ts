@@ -17,7 +17,7 @@ export async function fetchUltimateGuitarChordSheet(
   artist: string,
   title: string,
   onProgress?: ChordFetchProgress,
-  options?: { quiet?: boolean },
+  options?: { quiet?: boolean; timeoutMs?: number },
 ): Promise<SongDetail> {
   return fetchOnDemandChordSheet(
     'ultimate_guitar',

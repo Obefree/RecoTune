@@ -1,3 +1,4 @@
+import { captureInProgress } from '../utils/playbackAudioMode';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, FlatList,
@@ -10,7 +11,9 @@ import { assertPlaybackFileExists, assertFreshRecordingFile, saveAudioToPhoneLib
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect } from '@react-navigation/native';
+import { importStemsToStudio } from '../utils/studioImport';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
+import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTabBarVisibility } from '../context/TabBarVisibility';
 import SeekBar from '../components/SeekBar';
@@ -32,14 +35,13 @@ import {
   type RecordingInputInfo,
 } from '../utils/studioAudioRouting';
 import RecordingInputPicker from '../components/RecordingInputPicker';
-import { useRecordingBackground, warnExpoGoBackgroundRecording } from '../hooks/useRecordingBackground';
+import { useRecordingBackground } from '../hooks/useRecordingBackground';
 import TunerEngine, { PitchMessage } from '../components/TunerEngine';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import {
   applyMicMonitorAudioMode,
   releaseMicMonitorAudioMode,
   micMonitorActiveHint,
-  micMonitorLimitationsText,
 } from '../utils/micLiveMonitor';
 
 interface Recording {
@@ -60,7 +62,16 @@ function fmtDate(ts: number) {
     ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 }
 
-export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}) {
+export default function RecorderScreen({ embedded, onCaptureChange }: {
+  embedded?: boolean;
+  onCaptureChange?: (active: boolean) => void;
+} = {}) {
+  const navigation = useNavigation<BottomTabNavigationProp<{ Studio: undefined }>>();
+  const importing = useRef(false);
+  const starting = useRef(false);
+  const [recPending, setRecPending] = useState(false);
+  const [recNote, setRecNote] = useState('');
+  const focused = useRef(false);
   const insets = useSafeAreaInsets();
   const { height: windowH } = useWindowDimensions();
   const { setTabBarHidden } = useTabBarVisibility();
@@ -89,6 +100,8 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
   useEffect(() => { isRecordingRef.current = isRecording; }, [isRecording]);
   useEffect(() => { micMonitorOnRef.current = micMonitorOn; }, [micMonitorOn]);
 
+  useEffect(() => { onCaptureChange?.(recPending || isRecording); }, [recPending, isRecording, onCaptureChange]);
+
   const anyRecModalOpen = showQuality || renameRec !== null;
   useEffect(() => {
     setTabBarHidden(anyRecModalOpen);
@@ -103,6 +116,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
   const recRef     = useRef<Audio.Recording | null>(null);
   const isRecordingRef = useRef(false);
   const stoppingRecRef = useRef(false);
+  const playbackTicket = useRef(0);
   const soundRef   = useRef<Audio.Sound | null>(null);
   const recordingsRef = useRef<Recording[]>([]);
   const busyRef    = useRef(false);   // prevents concurrent stop/start
@@ -130,6 +144,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
     try {
       await FileSystem.makeDirectoryAsync(RECORDINGS_DIR, { intermediates: true });
       const files = await FileSystem.readDirectoryAsync(RECORDINGS_DIR);
+      const names = new Set(files);
       const recs: Recording[] = [];
       for (const f of files) {
         if (!/\.(m4a|wav|mp4|caf)$/i.test(f)) continue;
@@ -140,7 +155,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         const ts    = match ? parseInt(match[1], 10) : (info.modificationTime ?? 0) * 1000;
         recs.push({
           id: f, uri,
-          name: `Recording ${new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
+          name: (names.has(f + '.txt') && await FileSystem.readAsStringAsync(uri + '.txt').catch(() => '')) || `Recording ${new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
           createdAt: ts,
         });
       }
@@ -190,17 +205,14 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
 
   /* ─── Sound teardown (sync-safe) ─── */
   const killSound = useCallback(() => {
+    playbackTicket.current++;
     const s = soundRef.current;
     soundRef.current = null;
     setPlayingId(null);
     setIsPlaying(false);
     setPlayPos(0);
     setPlayDur(0);
-    if (s) {
-      s.stopAsync()
-        .catch(() => {})
-        .finally(() => s.unloadAsync().catch(() => {}));
-    }
+    if (s) void s.unloadAsync().catch(() => {});
   }, []);
 
   const stopMicMonitor = useCallback(async () => {
@@ -230,6 +242,10 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
 
   const startMicMonitor = useCallback(async () => {
     if (isRecordingRef.current || micMonitorOnRef.current || micMonitorBusy) return;
+    if (captureInProgress()) {
+      setMicMonitorError('Микрофон занят записью. Сначала остановите её.');
+      return;
+    }
     const { status } = await Audio.requestPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert('Нет доступа к микрофону');
@@ -259,6 +275,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
   }, [micMonitorOn, startMicMonitor, stopMicMonitor]);
 
   useFocusEffect(useCallback(() => {
+    focused.current = true;
     load();
     if (!isRecordingRef.current) {
       void revalidateStudioRoutingOnFocus(audioRoutingRef.current).then(({ routing }) => {
@@ -269,8 +286,9 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
       });
     }
     return () => {
+      focused.current = false;
       killSound();
-      void stopMicMonitor();
+      if (micMonitorOnRef.current) void stopMicMonitor();
       setTabBarHidden(false);
       setShowQuality(false);
       setRenameRec(null);
@@ -286,7 +304,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
     setRecInBackground(false);
     Alert.alert(
       'Запись прервана',
-      'Система остановила микрофон (часто в Expo Go или без dev build). Соберите приложение: npx expo run:android / run:ios.',
+      'Система остановила микрофон. Проверьте разрешение на запись и другие приложения, использующие микрофон.',
     );
   }, []);
 
@@ -295,60 +313,49 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
     isRecordingRef,
     recRef,
     stoppingRef: stoppingRecRef,
-    playThroughEarpieceAndroid:
-      audioRouting.mode === 'manual' && audioRouting.output === 'earpiece',
     onInBackgroundChange: setRecInBackground,
     onRecordingInterrupted: handleRecordingInterrupted,
   });
 
   /* ─── Playback ─── */
   const togglePlay = useCallback(async (rec: Recording) => {
-    if (busyRef.current) return;
+    if (busyRef.current || starting.current || stoppingRecRef.current || recRef.current) return;
+    killSound();
+    if (playingId === rec.id) return;
     busyRef.current = true;
-
+    const ticket = playbackTicket.current;
+    const current = () => focused.current && playbackTicket.current === ticket;
     try {
-      // Tapping the currently playing track → stop
-      if (playingId === rec.id) {
-        killSound();
-        return;
-      }
-
-      // Stop whatever is playing
-      killSound();
-
       await applyPlaybackAudioMode();
-
       const playbackUri = await assertPlaybackFileExists(rec.uri);
+      if (!current()) return;
       const { sound } = await Audio.Sound.createAsync(
         { uri: playbackUri },
-        { shouldPlay: true, progressUpdateIntervalMillis: 100 },
-        (st: AVPlaybackStatus) => {
-          if (!st.isLoaded) return;
-          setIsPlaying(st.isPlaying);
-          if (!playbackSeekingRef.current) {
-            setPlayPos(Math.round(st.positionMillis / 100) / 10);
-          }
-          if (st.durationMillis) setPlayDur(st.durationMillis / 1000);
-          if (st.didJustFinish) {
-            soundRef.current = null;
-            setPlayingId(null);
-            setIsPlaying(false);
-            if (!playbackSeekingRef.current) setPlayPos(0);
-          }
-        }
+        { progressUpdateIntervalMillis: 100 },
       );
-
-      // Guard: another operation may have already killed us
-      if (soundRef.current !== null) {
+      // The screen can close or a recording can start while the file is opening.
+      if (!current()) {
         await sound.unloadAsync();
         return;
       }
 
       soundRef.current = sound;
+      sound.setOnPlaybackStatusUpdate((st: AVPlaybackStatus) => {
+        if (soundRef.current !== sound || !st.isLoaded) return;
+        if (st.didJustFinish) {
+          killSound();
+          return;
+        }
+        setIsPlaying(st.isPlaying);
+        if (!playbackSeekingRef.current) setPlayPos(Math.round(st.positionMillis / 100) / 10);
+        if (st.durationMillis) setPlayDur(st.durationMillis / 1000);
+      });
       setPlayingId(rec.id);
+      await sound.playAsync();
     } catch (e) {
-      Alert.alert('Playback error', String(e));
+      if (!current()) return;
       killSound();
+      Alert.alert('Не удалось воспроизвести запись', String(e));
     } finally {
       busyRef.current = false;
     }
@@ -416,34 +423,58 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
 
   /* ─── Recording ─── */
   const startRecording = async () => {
-    if (micMonitorOnRef.current) {
-      await stopMicMonitor();
-    }
-    const { status } = await Audio.requestPermissionsAsync();
-    if (status !== 'granted') { Alert.alert('Permission denied'); return; }
-    warnExpoGoBackgroundRecording();
-    killSound();
-    await applyStudioAudioMode(audioRoutingRef.current, { recording: true });
+    if (starting.current || stoppingRecRef.current || recRef.current) return;
+    starting.current = true;
+    setRecPending(true);
     const rec = new Audio.Recording();
-    const btMic = routingUsesBluetoothMic(audioRoutingRef.current, audioRouteSnap);
-    await rec.prepareToRecordAsync(buildRecordingOptions(
-      qualityRef.current,
-      btMic ? { audioSource: 'voice_communication' } : undefined,
-    ));
-    await applyRecordingInput(rec, audioRoutingRef.current);
-    await rec.startAsync();
-    recRef.current = rec;
-    startRef.current = Date.now();
-    setIsRecording(true);
-    setRecDur(0);
-    timerRef.current = setInterval(() => setRecDur(Math.floor((Date.now() - startRef.current) / 1000)), 500);
+    try {
+      if (micMonitorOnRef.current) {
+        await stopMicMonitor();
+      }
+      const { status } = await Audio.requestPermissionsAsync();
+      if (status !== 'granted') { Alert.alert('Нет доступа к микрофону', 'Разрешите запись звука в настройках приложения.'); return; }
+      killSound();
+      const btMic = routingUsesBluetoothMic(audioRoutingRef.current, audioRouteSnap);
+      const options = buildRecordingOptions(
+        qualityRef.current,
+        btMic ? { audioSource: 'voice_communication' } : undefined,
+      );
+      let inputWarning = '';
+      const routing = audioRoutingRef.current;
+      const started = await rec.captureAsync(options, {
+        background: true,
+        earpiece: routing.mode === 'manual' && routing.output === 'earpiece',
+        current: () => focused.current,
+        configureInput: async () => {
+          const result = await applyRecordingInput(rec, routing);
+          inputWarning = result === 'missing' || result === 'rejected' ? 'Проверьте выбранный микрофон.' : '';
+        },
+      });
+      if (!started) return;
+      setRecNote([rec.foregroundOnly ? 'Оставьте приложение открытым.' : '',
+        rec.usedStandardQuality ? 'Стандартное качество, моно.' : '', inputWarning].filter(Boolean).join(' '));
+      isRecordingRef.current = true;
+      recRef.current = rec;
+      startRef.current = Date.now();
+      setIsRecording(true);
+      setRecDur(0);
+      timerRef.current = setInterval(() => setRecDur(Math.floor((Date.now() - startRef.current) / 1000)), 500);
+    } catch (error) {
+      await rec.stopAndUnloadAsync().catch(() => {});
+      await applyStudioAudioMode(audioRoutingRef.current, { recording: false }).catch(() => {});
+      Alert.alert('Ошибка записи', String(error));
+    } finally {
+      starting.current = false;
+      setRecPending(false);
+    }
   };
 
   const stopRecording = async () => {
-    if (!recRef.current) return;
+    if (!recRef.current || stoppingRecRef.current) return;
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
     try {
       stoppingRecRef.current = true;
+      setRecPending(true);
       await recRef.current.stopAndUnloadAsync();
       const uri = recRef.current.getURI();
       recRef.current = null;
@@ -458,23 +489,24 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         if (!fresh.ok) {
           Alert.alert('Запись', fresh.reason);
         } else {
-        const ts  = Date.now();
-        const ext = uri.split('.').pop() ?? 'm4a';
-        const dst = RECORDINGS_DIR + `rec_${ts}.${ext}`;
-        await FileSystem.makeDirectoryAsync(RECORDINGS_DIR, { intermediates: true });
-        await FileSystem.moveAsync({ from: fresh.uri, to: dst });
-        setRecordings(prev => [{
-          id: `rec_${ts}.${ext}`, uri: dst,
-          name: `Recording ${new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
-          createdAt: ts,
-        }, ...prev]);
-        const saved = await saveAudioToPhoneLibrary(dst);
-        if (!saved.ok) {
-          Alert.alert(
-            'Запись в приложении',
-            `${saved.error ?? 'Не удалось скопировать в память телефона'}. Файл есть в RecoTune; разрешите доступ к аудио, чтобы копия переживала удаление приложения.`,
-          );
-        }
+          const ts  = Date.now();
+          const ext = uri.split('.').pop() ?? 'm4a';
+          const dst = RECORDINGS_DIR + `rec_${ts}.${ext}`;
+          await FileSystem.makeDirectoryAsync(RECORDINGS_DIR, { intermediates: true });
+          await FileSystem.moveAsync({ from: fresh.uri, to: dst });
+          setRecordings(prev => [{
+            id: `rec_${ts}.${ext}`, uri: dst,
+            name: `Recording ${new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`,
+            createdAt: ts,
+          }, ...prev]);
+          // Shared storage is optional and its permission dialog must not block the next take.
+          void saveAudioToPhoneLibrary(dst).then(saved => {
+            if (saved.ok || !focused.current) return;
+            Alert.alert(
+              'Запись в приложении',
+              `${saved.error ?? 'Не удалось скопировать в память телефона'}. Файл есть в RecoTune; разрешите доступ к аудио, чтобы копия переживала удаление приложения.`,
+            );
+          });
         }
       } else {
         Alert.alert(
@@ -487,9 +519,12 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
     } catch (e) {
       setIsRecording(false);
       setRecInBackground(false);
-      Alert.alert('Stop error', String(e));
+      recRef.current = null;
+      Alert.alert('Не удалось сохранить запись', String(e));
     } finally {
+      isRecordingRef.current = false;
       stoppingRecRef.current = false;
+      setRecPending(false);
     }
   };
 
@@ -546,8 +581,28 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
   }, [shareRecording]);
 
   /* ─── Delete / Rename ─── */
-  const applyRename = useCallback(() => {
+  const openInStudio = async (item: Recording) => {
+    if (importing.current || isRecordingRef.current) return;
+    importing.current = true;
+    try {
+      killSound();
+      await importStemsToStudio([{ uri: item.uri, label: item.name }], item.name, 'new');
+      navigation.navigate('Studio');
+    } catch (error) {
+      Alert.alert('Не удалось открыть в студии', String(error));
+    } finally {
+      importing.current = false;
+    }
+  };
+
+  const applyRename = useCallback(async () => {
     if (renameRec && renameText.trim()) {
+      try {
+        await FileSystem.writeAsStringAsync(renameRec.uri + '.txt', renameText.trim());
+      } catch (error) {
+        Alert.alert('Не удалось сохранить имя', String(error));
+        return;
+      }
       setRecordings(p => p.map(r => r.id === renameRec.id ? { ...r, name: renameText.trim() } : r));
     }
     setRenameRec(null);
@@ -567,6 +622,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         text: 'Delete', style: 'destructive', onPress: async () => {
           if (playingId === rec.id) killSound();
           await FileSystem.deleteAsync(rec.uri, { idempotent: true });
+          await FileSystem.deleteAsync(rec.uri + '.txt', { idempotent: true }).catch(() => {});
           setRecordings(p => p.filter(r => r.id !== rec.id));
         },
       },
@@ -596,6 +652,13 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         <View style={styles.recInfo}>
           <Text style={styles.recName}>{item.name}</Text>
           <Text style={styles.recDate}>{fmtDate(item.createdAt)}</Text>
+          <TouchableOpacity onPress={() => void openInStudio(item)} disabled={isRecording}
+            accessibilityRole="button" accessibilityLabel="Создать проект с записью на первой дорожке"
+            style={{ alignSelf: 'flex-start', paddingVertical: 6 }}>
+            <Text style={{ color: isRecording ? '#767687' : '#58dfb1', fontWeight: '700', fontSize: 13 }}>
+              В студию · дорожка 1
+            </Text>
+          </TouchableOpacity>
 
           {playing && (
             <>
@@ -645,6 +708,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
               {
                 text: 'Delete', style: 'destructive', onPress: async () => {
                   await FileSystem.deleteAsync(item.uri, { idempotent: true });
+                  await FileSystem.deleteAsync(item.uri + '.txt', { idempotent: true }).catch(() => {});
                   setRecordings(p => p.filter(r => r.id !== item.id));
                 },
               },
@@ -674,7 +738,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         <TouchableOpacity
           style={[styles.micMonitorBtn, micMonitorOn && styles.micMonitorBtnOn]}
           onPress={toggleMicMonitor}
-          disabled={isRecording || micMonitorBusy}
+          disabled={recPending || isRecording || micMonitorBusy}
           activeOpacity={0.85}
         >
           <Ionicons
@@ -694,7 +758,7 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
         <Text style={styles.micMonitorHint} numberOfLines={4}>
           {micMonitorOn
             ? micMonitorActiveHint(audioRouteSnap?.listenHint, audioRouting)
-            : micMonitorLimitationsText()}
+            : 'Для прослушивания подключите наушники. При записи монитор выключится автоматически.'}
         </Text>
         {micMonitorError ? (
           <Text style={styles.micMonitorWarn}>{micMonitorError}</Text>
@@ -716,11 +780,12 @@ export default function RecorderScreen({ embedded }: { embedded?: boolean } = {}
           onPress={isRecording ? stopRecording : startRecording}
           style={[styles.recBtn, isRecording ? styles.recBtnActive : null]}
           activeOpacity={0.8}
-          disabled={micMonitorOn && !isRecording}
+          disabled={recPending || (micMonitorBusy && !micMonitorOn)}
         >
           <Ionicons name={isRecording ? 'stop' : 'mic'} size={36} color="#fff" />
         </TouchableOpacity>
-        <Text style={styles.hint}>{isRecording ? 'Tap to stop' : 'Tap to record'}</Text>
+        <Text style={styles.hint} accessibilityLiveRegion="polite">{recPending ? (stoppingRecRef.current ? 'Сохраняем…' : 'Включаем микрофон…') : isRecording ? 'Нажмите для остановки' : 'Нажмите для записи'}</Text>
+        {isRecording && recNote ? <Text style={styles.hint}>{recNote}</Text> : null}
       </View>
 
       {/* List */}
@@ -895,7 +960,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   micMonitorMeterFill: { height: '100%', backgroundColor: '#00e676', borderRadius: 2 },
-  micMonitorHint: { color: '#555', fontSize: 10, lineHeight: 14, marginTop: 8 },
+  micMonitorHint: { color: '#a0a0b6', fontSize: 12, lineHeight: 14, marginTop: 8 },
   micMonitorWarn: { color: '#ff9800', fontSize: 10, marginTop: 6 },
 
   recordArea: { alignItems: 'center', paddingVertical: 20, marginHorizontal: 16, backgroundColor: '#111118', borderRadius: 20, borderWidth: 1, borderColor: '#222', marginBottom: 20 },
@@ -905,7 +970,7 @@ const styles = StyleSheet.create({
   recBackgroundHint: { color: '#ff9800', fontSize: 11, fontWeight: '600' },
   recBtn: { width: 80, height: 80, borderRadius: 40, backgroundColor: '#1e1e28', alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: '#333' },
   recBtnActive: { backgroundColor: '#ff1744', borderColor: '#ff1744' },
-  hint: { color: '#444', fontSize: 12, marginTop: 10, letterSpacing: 1 },
+  hint: { color: '#c5c5d6', fontSize: 12, marginTop: 10, letterSpacing: 1 },
 
   listWrap: { flex: 1, paddingHorizontal: 16 },
   listTitleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 8 },

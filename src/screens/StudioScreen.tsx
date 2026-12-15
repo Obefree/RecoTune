@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import { Audio, AVPlaybackStatus, startMetronomeClick, stopMetronomeClick } from '../utils/audio';
 import { useMediaRemoteControls } from '../hooks/useMediaRemoteControls';
-import { useRecordingBackground, warnExpoGoBackgroundRecording } from '../hooks/useRecordingBackground';
+import { useRecordingBackground } from '../hooks/useRecordingBackground';
 import { assertPlaybackFileExists, assertFreshRecordingFile, saveAudioToPhoneLibrary } from '../utils/playbackUri';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
@@ -19,21 +19,15 @@ import WebView from 'react-native-webview';
 import { useTabBarVisibility } from '../context/TabBarVisibility';
 import { useLocale } from '../context/LocaleContext';
 import { clampMetronomeBpm, METRONOME_BPM_DEFAULT } from '../utils/metronomeClick';
+import { StudioTimeline } from '../utils/studioTimeline';
 import SeekBar from '../components/SeekBar';
 import RecordingInputPicker from '../components/RecordingInputPicker';
 import MetronomeBar from '../components/MetronomeBar';
 
-/* ─── Types ─── */
-interface Track {
-  id: string;
-  uri: string;
-  label: string;
-  color: string;
-  offsetMs?: number;
-  /** Линейная громкость в сведении / Play all (0…2, 1 = номинал). В expo-av ограничиваем до 1. */
-  gain?: number;
-}
-interface Session { id: string; name: string; createdAt: number; tracks: Track[] }
+import {
+  type StudioSession as Session, type StudioTrack as Track, STUDIO_AUDIO_DIR as STUDIO_DIR,
+  MAX_TRACKS, TRACK_COLORS, loadStudioSessions, saveStudioSessions, takeImportedSessionId,
+} from '../utils/studioImport';
 
 import {
   RecQuality, QUALITY_PRESETS, DEFAULT_QUALITY,
@@ -62,9 +56,6 @@ import {
 } from '../utils/studioAudioRouting';
 
 /* ─── Constants ─── */
-const MAX_TRACKS    = 10;
-const SESSIONS_FILE = (FileSystem.documentDirectory ?? '') + 'studio_sessions.json';
-const STUDIO_DIR    = (FileSystem.documentDirectory ?? '') + 'studio/';
 const LATENCY_FILE        = (FileSystem.documentDirectory ?? '') + 'studio_latency.json';
 
 // prerollMs = оценка задержки монитор→микрофон (провод ~150, BT ~280).
@@ -96,24 +87,14 @@ async function waitForPlaybackStart(sound: Audio.Sound, startMs: number): Promis
 async function rewindPlaybackToOffsets(
   sounds: Audio.Sound[],
   tracks: Track[],
+  durations: number[],
 ): Promise<void> {
   await Promise.all(sounds.map(async (sound, i) => {
-    const off = Math.max(0, tracks[i]?.offsetMs ?? 0);
-    try {
-      await sound.setStatusAsync({ shouldPlay: false, positionMillis: off });
-    } catch {
-      try {
-        await sound.setPositionAsync(off);
-      } catch {}
-    }
+    if ((tracks[i]?.offsetMs ?? 0) >= durations[i]) return;
+    await sound.cueAsync(Math.max(0, tracks[i]?.offsetMs ?? 0));
   }));
 }
 
-const TRACK_COLORS = [
-  '#7c4dff', '#00e676', '#ff5252', '#ffeb3b',
-  '#40c4ff', '#ff6d00', '#ea80fc', '#69f0ae',
-  '#ff4081', '#b0bec5',
-];
 const TRACK_LABELS = [
   'Guitar', 'Voice', 'Bass', 'Keys',
   'Drums', 'Synth', 'Strings', 'Brass',
@@ -124,10 +105,16 @@ function fmt(s: number) {
   return `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`;
 }
 
-function playbackVolume(track: Track, muted: boolean): number {
+function mixGain(track: Track, muted: boolean): number {
   if (muted) return 0;
-  const g = typeof track.gain === 'number' && Number.isFinite(track.gain) ? track.gain : 1;
-  return Math.min(1, Math.max(0, g));
+  return Math.min(2, Math.max(0, Number.isFinite(track.gain) ? track.gain! : 1));
+}
+
+// Native players cap volume at 1. Scale all channels together to preserve the mix.
+function previewLevels(session: Session, muted: Record<string, boolean>) {
+  const gains = session.tracks.map(t => mixGain(t, !!muted[t.id]));
+  const peak = Math.max(1, ...gains);
+  return gains.map(g => g / peak);
 }
 
 /* ─── HoldButton — tap once, hold to auto-repeat every 80 ms ─── */
@@ -231,7 +218,7 @@ function TrackRow({
           {index > 0 && (
             <View style={styles.trackOffsetRow}>
               <Text style={styles.trackChipTag}>мс</Text>
-              <HoldButton onPress={() => onOffsetChange(track, -10)} style={styles.trackOffsetBtnArea}>
+              <HoldButton onPress={() => onOffsetChange(track, -5)} style={styles.trackOffsetBtnArea}>
                 <Text style={styles.trackOffsetBtn}>−</Text>
               </HoldButton>
               <TouchableOpacity
@@ -245,7 +232,7 @@ function TrackRow({
                   {(track.offsetMs ?? 0) > 0 ? '+' : ''}{track.offsetMs ?? 0}
                 </Text>
               </TouchableOpacity>
-              <HoldButton onPress={() => onOffsetChange(track, +10)} style={styles.trackOffsetBtnArea}>
+              <HoldButton onPress={() => onOffsetChange(track, +5)} style={styles.trackOffsetBtnArea}>
                 <Text style={styles.trackOffsetBtn}>+</Text>
               </HoldButton>
             </View>
@@ -333,8 +320,9 @@ export default function StudioScreen() {
   const [mixState, setMixState]           = useState<'idle'|'loading'|'mixing'|'done'|'error'>('idle');
   const [mixProgress, setMixProgress]     = useState('');
   const [mixHtml, setMixHtml]             = useState<string | null>(null);
+  const [mixStereo, setMixStereo] = useState(false);
   const [mixBitDepth, setMixBitDepth]     = useState<16|24>(16);
-  const mixerRef = useRef<WebView>(null);
+  const mixerRef = useRef<WebView<object>>(null);
   const [clickOn, setClickOn] = useState(false);
   const [clickBpm, setClickBpm] = useState(METRONOME_BPM_DEFAULT);
 
@@ -344,6 +332,7 @@ export default function StudioScreen() {
 
   // Latency compensation
   const [prerollMs, setPrerollMs]         = useState(DEFAULT_PREROLL_MS);
+  const latencyWrite = useRef(Promise.resolve());
   const prerollRef = useRef(DEFAULT_PREROLL_MS);
 
   const [audioRouting, setAudioRouting]   = useState<StudioAudioRouting>(DEFAULT_AUDIO_ROUTING);
@@ -372,6 +361,10 @@ export default function StudioScreen() {
   const recRef      = useRef<Audio.Recording | null>(null);
   const isRecordingRef = useRef(false);
   const stoppingRecRef = useRef(false);
+  const timeline = useRef<StudioTimeline | null>(null);
+  const transportGeneration = useRef(0);
+  const preparing = useRef(false);
+  const [startingTrack, setStartingTrack] = useState(false);
   const allSounds   = useRef<Audio.Sound[]>([]);
   const soloSound   = useRef<Audio.Sound | null>(null);
   const timerRef    = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -403,18 +396,28 @@ export default function StudioScreen() {
 
   /* ── Persistence ── */
   const saveSessions = useCallback(async (data: Session[]) => {
-    await FileSystem.writeAsStringAsync(SESSIONS_FILE, JSON.stringify(data));
+    const previousIds = sessionsRef.current.map(session => session.id);
+    sessionsRef.current = data;
+    try {
+      await saveStudioSessions(data, previousIds);
+    } catch (error) {
+      Alert.alert('Проект не сохранён', String(error));
+    }
   }, []);
 
   const loadSessions = useCallback(async () => {
     try {
       await FileSystem.makeDirectoryAsync(STUDIO_DIR, { intermediates: true });
-      const info = await FileSystem.getInfoAsync(SESSIONS_FILE);
-      if (info.exists) {
-        const raw = await FileSystem.readAsStringAsync(SESSIONS_FILE);
-        setSessions(JSON.parse(raw));
+      const data = await loadStudioSessions();
+      setSessions(data);
+      sessionsRef.current = data;
+      if (!isRecordingRef.current && !stoppingRecRef.current) {
+        const id = takeImportedSessionId() ?? activeSessionRef.current?.id;
+        setActiveSession(data.find(s => s.id === id) ?? null);
       }
-    } catch {}
+    } catch (error) {
+      Alert.alert('Ошибка загрузки проектов', String(error));
+    }
   }, []);
 
   const loadQuality = useCallback(async () => {
@@ -425,7 +428,7 @@ export default function StudioScreen() {
       const info = await FileSystem.getInfoAsync(LATENCY_FILE);
       if (info.exists) {
         const ms = JSON.parse(await FileSystem.readAsStringAsync(LATENCY_FILE));
-        const effective = (typeof ms === 'number' && ms > 0) ? ms : DEFAULT_PREROLL_MS;
+        const effective = (Number.isFinite(ms) && ms >= 0 && ms <= 1200) ? ms : DEFAULT_PREROLL_MS;
         setPrerollMs(effective); prerollRef.current = effective;
       }
     } catch {}
@@ -436,7 +439,10 @@ export default function StudioScreen() {
 
   const savePreroll = useCallback(async (ms: number) => {
     setPrerollMs(ms); prerollRef.current = ms;
-    await FileSystem.writeAsStringAsync(LATENCY_FILE, JSON.stringify(ms));
+    latencyWrite.current = latencyWrite.current
+      .then(() => FileSystem.writeAsStringAsync(LATENCY_FILE, JSON.stringify(ms)))
+      .catch(error => Alert.alert('Не удалось сохранить задержку', String(error)));
+    await latencyWrite.current;
   }, []);
 
   const refreshAudioRoutes = useCallback(async (): Promise<AudioRouteSnapshot> => {
@@ -484,7 +490,6 @@ export default function StudioScreen() {
   }, [showQuality, refreshAudioRoutes]);
 
   useEffect(() => {
-    loadSessions();
     loadQuality().then(() => {
       applyStudioAudioMode(audioRoutingRef.current).catch(() => {});
     });
@@ -498,14 +503,16 @@ export default function StudioScreen() {
 
   /* ── Sound teardown ── */
   const killAllSounds = useCallback(async () => {
+    transportGeneration.current++;
+    timeline.current?.dispose();
+    timeline.current = null;
+    playAllPausedForScrubRef.current = false;
     const sounds = allSounds.current;
     allSounds.current = [];
     allSoundTrackIds.current = [];
     setPlayingAll(false);
     setAllPlayPos(0);
-    for (const s of sounds) {
-      try { await s.stopAsync(); await s.unloadAsync(); } catch {}
-    }
+    await Promise.all(sounds.map(sound => sound.unloadAsync().catch(() => {})));
   }, []);
 
   const killSolo = useCallback(() => {
@@ -526,7 +533,7 @@ export default function StudioScreen() {
     void killAllSounds();
     Alert.alert(
       'Запись прервана',
-      'Система остановила микрофон (часто в Expo Go или без dev build). Соберите приложение: npx expo run:android / run:ios.',
+      'Система остановила микрофон. Проверьте разрешение на запись и другие приложения, использующие микрофон.',
     );
   }, [killAllSounds]);
 
@@ -535,8 +542,6 @@ export default function StudioScreen() {
     isRecordingRef,
     recRef,
     stoppingRef: stoppingRecRef,
-    playThroughEarpieceAndroid:
-      audioRouting.mode === 'manual' && audioRouting.output === 'earpiece',
     onInBackgroundChange: setRecInBackground,
     onRecordingInterrupted: handleRecordingInterrupted,
   });
@@ -544,6 +549,7 @@ export default function StudioScreen() {
   useFocusEffect(useCallback(() => {
     loadSessions();
     void (async () => {
+      if (isRecordingRef.current || preparing.current) return;
       const { routing, snap } = await revalidateStudioRoutingOnFocus(audioRoutingRef.current);
       if (routing !== audioRoutingRef.current) {
         setAudioRouting(routing);
@@ -584,7 +590,7 @@ export default function StudioScreen() {
       const playbackUri = await assertPlaybackFileExists(track.uri);
       const { sound } = await Audio.Sound.createAsync(
         { uri: playbackUri },
-        { shouldPlay: true, progressUpdateIntervalMillis: 100, volume: playbackVolume(track, false) },
+        { shouldPlay: true, progressUpdateIntervalMillis: 100, volume: Math.min(1, mixGain(track, false)) },
         (st: AVPlaybackStatus) => {
           if (!st.isLoaded) return;
           if (!soloSeekingRef.current) {
@@ -638,26 +644,19 @@ export default function StudioScreen() {
   }, [soloTrackId, toggleSolo]);
 
   const togglePlayAllRemote = useCallback(async () => {
-    if (!playingAll || allSounds.current.length === 0) return;
-    const st = await allSounds.current[0].getStatusAsync() as AVPlaybackStatus;
-    if (!st.isLoaded) return;
-    if (st.isPlaying) {
-      await Promise.all(allSounds.current.map(s => s.pauseAsync().catch(() => {})));
-    } else {
-      await Promise.all(allSounds.current.map(s => s.playAsync().catch(() => {})));
-    }
-  }, [playingAll]);
+    const controller = timeline.current;
+    if (controller?.playing) controller.pause();
+    else controller?.resume();
+  }, []);
 
-  const pauseAllForScrub = useCallback(async () => {
-    if (!playingAll || allSounds.current.length === 0) return;
-    playAllPausedForScrubRef.current = true;
-    await Promise.all(allSounds.current.map(s => s.pauseAsync().catch(() => {})));
-  }, [playingAll]);
+  const pauseAllForScrub = useCallback(() => {
+    playAllPausedForScrubRef.current = !!timeline.current?.playing;
+    timeline.current?.pause();
+  }, []);
 
   const resumeAllAfterScrub = useCallback(() => {
-    if (!playAllPausedForScrubRef.current) return;
+    if (playAllPausedForScrubRef.current) timeline.current?.resume();
     playAllPausedForScrubRef.current = false;
-    allSounds.current.forEach(s => { s.playAsync().catch(() => {}); });
   }, []);
 
   const beginSoloScrub = useCallback(() => {
@@ -671,13 +670,8 @@ export default function StudioScreen() {
   }, [soloTrackId]);
 
   /* ── Master seek (all sounds) ── */
-  const handleMasterSeek = useCallback((posMs: number) => {
-    const sess = activeSessionRef.current;
-    allSounds.current.forEach((s, i) => {
-      const off = sess?.tracks[i]?.offsetMs ?? 0;
-      // File position = session position + offset (clamped to 0)
-      s.setStatusAsync({ positionMillis: Math.max(0, posMs + off) }).catch(() => {});
-    });
+  const handleMasterSeek = useCallback(async (posMs: number) => {
+    await timeline.current?.seek(posMs);
     setAllPlayPos(Math.max(0, posMs) / 1000);
   }, []);
 
@@ -727,168 +721,148 @@ export default function StudioScreen() {
         : null,
   );
 
-  /** Во время Play all — сразу пересчитать позиции файлов под новые offsetMs (та же логика, что у master seek). */
-  const liveResyncTrackOffsets = useCallback((sess: Session) => {
-    const sounds = allSounds.current;
-    if (sounds.length === 0 || sounds.length !== sess.tracks.length) return;
-    for (let i = 0; i < sess.tracks.length; i++) {
-      if (sess.tracks[i].id !== allSoundTrackIds.current[i]) return;
+  const liveResyncTrackOffsets = useCallback((sess: Session, id?: string) => {
+    if (sess.tracks.every((track, i) => track.id === allSoundTrackIds.current[i])) {
+      timeline.current?.adjust(sess.tracks, id);
     }
-    const ref0 = sounds[0];
-    void ref0.getStatusAsync().then(st => {
-      if (!st.isLoaded) return;
-      const ref0off = Math.max(0, sess.tracks[0]?.offsetMs ?? 0);
-      const T = Math.max(0, (st.positionMillis ?? 0) - ref0off);
-      sounds.forEach((sound, i) => {
-        const off = sess.tracks[i]?.offsetMs ?? 0;
-        sound.setStatusAsync({ positionMillis: Math.max(0, T + off) }).catch(() => {});
-      });
-      setAllPlayPos(T / 1000);
-    });
   }, []);
 
   /* ── Mute toggle ── */
+  const updatePreview = useCallback((session: Session) => {
+    const levels = previewLevels(session, mutedRef.current);
+    allSounds.current.forEach((sound, i) => {
+      if (session.tracks[i]?.id === allSoundTrackIds.current[i]) {
+        void sound.setVolumeAsync(levels[i]).catch(() => {});
+      }
+    });
+  }, []);
+
   const toggleMute = useCallback((track: Track) => {
     const next = { ...mutedRef.current, [track.id]: !mutedRef.current[track.id] };
     mutedRef.current = next;
     setMutedTracks({ ...next });
-    // Apply live volume if currently playing
-    const idx = allSoundTrackIds.current.indexOf(track.id);
-    if (idx >= 0 && allSounds.current[idx]) {
-      const v = playbackVolume(track, !!next[track.id]);
-      allSounds.current[idx].setStatusAsync({ volume: v }).catch(() => {});
+    if (activeSessionRef.current) updatePreview(activeSessionRef.current);
+  }, [updatePreview]);
+
+  const loadMix = useCallback(async (session: Session, generation: number) => {
+    const levels = previewLevels(session, mutedRef.current);
+    const loaded: Audio.Sound[] = [];
+    const durations: number[] = [];
+    const results = await Promise.allSettled(session.tracks.map(async (track, i) => {
+      const uri = await assertPlaybackFileExists(track.uri);
+      const { sound } = await Audio.Sound.createAsync({ uri }, {
+        shouldPlay: false,
+        volume: levels[i], progressUpdateIntervalMillis: 100,
+      });
+      loaded[i] = sound;
+      const status = await sound.getStatusAsync();
+      if (!status.isLoaded || !status.durationMillis) throw new Error('Не удалось открыть ' + track.label);
+      durations[i] = status.durationMillis;
+      // Read the original duration before seeking. Tracks entirely before zero are skipped by the timeline.
+      const offset = track.offsetMs ?? 0;
+      if (offset > 0 && offset < status.durationMillis) await sound.cueAsync(offset);
+    }));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed || generation !== transportGeneration.current) {
+      await Promise.all(loaded.map(sound => sound.unloadAsync().catch(() => {})));
+      if (failed?.status === 'rejected') throw failed.reason;
+      return null;
     }
+    allSounds.current = loaded;
+    allSoundTrackIds.current = session.tracks.map(t => t.id);
+    return { loaded, durations };
   }, []);
 
-  /* ── Play all ── */
   const playAll = useCallback(async (session: Session) => {
-    if (session.tracks.length === 0) { Alert.alert('No tracks yet'); return; }
+    if (!session.tracks.length || preparing.current || stoppingRecRef.current) return;
+    preparing.current = true;
     killSolo();
-    await killAllSounds();
-    setAllPlayPos(0);
-    setAllPlayDur(0);
+    const teardown = killAllSounds();
+    const generation = transportGeneration.current;
     try {
+      await teardown;
       await applyStudioAudioMode(audioRoutingRef.current, { recording: false });
-
-      const uris = await Promise.all(
-        session.tracks.map((t) => assertPlaybackFileExists(t.uri)),
-      );
-
-      // Load every sound pre-positioned at its offset so playAsync() fires
-      // immediately without a second round-trip to the bridge.
-      // Positive offset → skip N ms of silence at start (content moves earlier).
-      // Negative offset → track starts at 0 but fires N ms after the others.
-      const loaded = await Promise.all(
-        session.tracks.map((t, i) => {
-          const off = Math.max(0, t.offsetMs ?? 0); // negative handled via setTimeout below
-          const vol = playbackVolume(t, !!mutedRef.current[t.id]);
-          return Audio.Sound.createAsync(
-            { uri: uris[i] },
-            { shouldPlay: false, positionMillis: off, volume: vol, progressUpdateIntervalMillis: 100 },
-          ).then(({ sound }) => sound);
-        })
-      );
-      allSounds.current = loaded;
-      allSoundTrackIds.current = session.tracks.map(t => t.id);
+      const mix = await loadMix(session, generation);
+      if (!mix) return;
       setPlayingAll(true);
-
-      // Progress tracking: use track 0 as reference (simplest and most stable)
-      const ref0off = Math.max(0, (session.tracks[0]?.offsetMs ?? 0));
-      loaded[0].setOnPlaybackStatusUpdate((st: AVPlaybackStatus) => {
-        if (!st.isLoaded) return;
-        if (st.durationMillis) setAllPlayDur((st.durationMillis - ref0off) / 1000);
-        if (!masterSeekingRef.current) {
-          const sec = Math.max(0, (st.positionMillis - ref0off) / 1000);
-          setAllPlayPos(Math.round(sec * 10) / 10);
-        }
-        if (st.didJustFinish) killAllSounds();
-      });
-
-      // Fire: positive-offset tracks play immediately (already pre-positioned).
-      // Negative-offset tracks start from pos=0 after |offset| ms delay.
-      loaded.forEach((sound, i) => {
-        const off = session.tracks[i].offsetMs ?? 0;
-        if (off >= 0) {
-          sound.playAsync().catch(() => {});
-        } else {
-          setTimeout(() => { sound.playAsync().catch(() => {}); }, Math.abs(off));
-        }
-      });
-    } catch (e) { Alert.alert('Playback error', String(e)); }
-  }, [killSolo, killAllSounds]);
+      timeline.current = new StudioTimeline(mix.loaded, session.tracks, mix.durations,
+        (ms, total) => {
+          if (!masterSeekingRef.current) setAllPlayPos(ms / 1000);
+          setAllPlayDur(total / 1000);
+        },
+        () => void killAllSounds(),
+        error => { void killAllSounds(); Alert.alert('Ошибка воспроизведения', String(error)); },
+      );
+      timeline.current.resume();
+    } catch (e) {
+      await killAllSounds();
+      Alert.alert('Ошибка воспроизведения', String(e));
+    } finally { preparing.current = false; }
+  }, [killSolo, killAllSounds, loadMix]);
 
   /* ── Record new track ── */
   const recordTrack = useCallback(async (session: Session) => {
     if (session.tracks.length >= MAX_TRACKS) { Alert.alert(`Max ${MAX_TRACKS} tracks`); return; }
-    const { status } = await Audio.requestPermissionsAsync();
-    if (status !== 'granted') { Alert.alert('Microphone permission denied'); return; }
-
-    warnExpoGoBackgroundRecording();
+    if (preparing.current || stoppingRecRef.current || recRef.current) return;
+    preparing.current = true;
     killSolo();
-    await killAllSounds();
-
+    const teardown = killAllSounds();
+    const generation = transportGeneration.current;
+    setStartingTrack(true);
+    let pendingRecording: Audio.Recording | null = null;
     try {
-      await applyStudioAudioMode(audioRoutingRef.current, { recording: true });
+      await teardown;
+      const { status } = await Audio.requestPermissionsAsync();
+      if (status !== 'granted') { Alert.alert('Нет доступа к микрофону'); return; }
+      const mix = await loadMix(session, generation);
+      if (!mix) return;
+      const playbackSounds = mix.loaded;
 
-      // Load all existing tracks with the SAME offsets and mute state as playAll,
-      // so the musician hears exactly what will be heard during playback.
-      const playbackSounds = await Promise.all(
-        session.tracks.map(async (t) => {
-          const off = Math.max(0, t.offsetMs ?? 0);
-          const vol = playbackVolume(t, !!mutedRef.current[t.id]);
-          const playbackUri = await assertPlaybackFileExists(t.uri);
-          return Audio.Sound.createAsync(
-            { uri: playbackUri },
-            { shouldPlay: false, positionMillis: off, volume: vol }
-          ).then(({ sound }) => sound);
-        })
-      );
-      allSounds.current = playbackSounds;
-
-      // Prepare recording
       const rec = new Audio.Recording();
+      pendingRecording = rec;
       const btMic = routingUsesBluetoothMic(audioRoutingRef.current, audioRouteSnapRef.current);
-      await rec.prepareToRecordAsync(buildRecordingOptions(
+      const options = buildRecordingOptions(
         qualityRef.current,
         btMic ? { audioSource: 'voice_communication' } : undefined,
-      ));
+      );
 
       // ── Прогрев плеера, затем rewind, затем mic+play вместе ─────────
       // Иначе waitForPlaybackStart (20–500 мс, плавает) остаётся в файле овердаба,
       // и на каждой новой дорожке приходится ставить другую ручную задержку (~830).
       // BT: setInput/SCO только ПОСЛЕ прогрева — A2DP минуса иначе сбрасывает гарнитуру,
       // и MediaRecorder пишет пустой файл.
-      const warmupTimeouts: ReturnType<typeof setTimeout>[] = [];
-      playbackSounds.forEach((s, i) => {
-        const off = session.tracks[i]?.offsetMs ?? 0;
-        if (off >= 0) s.playAsync().catch(() => {});
-        else warmupTimeouts.push(setTimeout(() => { s.playAsync().catch(() => {}); }, Math.abs(off)));
+      playbackSounds.forEach((sound, i) => {
+        if ((session.tracks[i].offsetMs ?? 0) >= mix.durations[i]) return;
+        void sound.setVolumeAsync(0);
+        void sound.playAsync().catch(() => {});
       });
       const refIdx = session.tracks.findIndex(t => (t.offsetMs ?? 0) >= 0);
       if (refIdx >= 0 && playbackSounds[refIdx]) {
         await waitForPlaybackStart(playbackSounds[refIdx], Math.max(0, session.tracks[refIdx].offsetMs ?? 0));
       }
-      warmupTimeouts.forEach(clearTimeout);
-      await rewindPlaybackToOffsets(playbackSounds, session.tracks);
+      await rewindPlaybackToOffsets(playbackSounds, session.tracks, mix.durations);
 
-      const inputResult = await applyRecordingInput(rec, audioRoutingRef.current);
-      if (inputResult === 'missing' || inputResult === 'rejected') {
-        setInputApplyNote(
-          inputResult === 'missing'
-            ? 'Выбранный микрофон не найден — пишем на системный. Обнови список в настройках.'
-            : 'Bluetooth-микрофон не подключился — пишем на системный. Подождите гарнитуру или выберите микрофон телефона.',
-        );
-      } else {
-        setInputApplyNote(null);
-      }
-
-      await rec.startAsync();
-      playbackSounds.forEach((s, i) => {
-        const off = session.tracks[i]?.offsetMs ?? 0;
-        if (off >= 0) s.playAsync().catch(() => {});
-        else setTimeout(() => { s.playAsync().catch(() => {}); }, Math.abs(off));
+      if (generation !== transportGeneration.current) return;
+      updatePreview(session);
+      const routing = audioRoutingRef.current;
+      let warning = '';
+      const started = await rec.captureAsync(options, {
+        background: true,
+        earpiece: routing.mode === 'manual' && routing.output === 'earpiece',
+        current: () => generation === transportGeneration.current,
+        configureInput: async () => {
+          const result = await applyRecordingInput(rec, routing);
+          warning = result === 'missing' || result === 'rejected' ? 'Проверьте выбранный микрофон.' : '';
+        },
       });
+      if (!started) return;
+      setInputApplyNote([rec.foregroundOnly ? 'Оставьте приложение открытым.' : '',
+        rec.usedStandardQuality ? 'Стандартное качество, моно.' : '', warning].filter(Boolean).join(' ') || null);
       recRef.current = rec;
+      isRecordingRef.current = true;
+      timeline.current = new StudioTimeline(playbackSounds, session.tracks, mix.durations,
+        () => {}, () => {}, error => Alert.alert('Ошибка фонограммы', String(error)));
+      timeline.current.resume();
       startRef.current = Date.now();
 
       setIsRecording(true);
@@ -898,30 +872,28 @@ export default function StudioScreen() {
         setRecDuration(Math.floor((Date.now() - startRef.current) / 1000));
       }, 500);
     } catch (e) {
-      Alert.alert('Record error', String(e));
-    }
-  }, [killSolo, killAllSounds]);
+      await pendingRecording?.stopAndUnloadAsync().catch(() => {});
+      recRef.current = null;
+      isRecordingRef.current = false;
+      await killAllSounds();
+      Alert.alert('Ошибка записи', String(e));
+    } finally { preparing.current = false; setStartingTrack(false); }
+  }, [killSolo, killAllSounds, loadMix, updatePreview]);
 
   const stopRecording = useCallback(async () => {
-    if (!recRef.current) return;
+    if (!recRef.current || stoppingRecRef.current) return;
+    stoppingRecRef.current = true;
     if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
 
-    await killAllSounds();
-
     try {
-      stoppingRecRef.current = true;
-      await recRef.current.stopAndUnloadAsync();
+      await Promise.all([recRef.current.stopAndUnloadAsync(), killAllSounds()]);
       const uri = recRef.current.getURI();
       recRef.current = null;
-      setIsRecording(false);
-      setRecInBackground(false);
       try {
         await applyStudioAudioMode(audioRoutingRef.current, { recording: false });
       } catch {}
 
-      // Use refs to get the guaranteed-fresh session state
-      const currentSession  = activeSessionRef.current;
-      const currentSessions = sessionsRef.current;
+      const currentSession = activeSessionRef.current;
 
       if (uri && currentSession) {
         const btMic = routingUsesBluetoothMic(audioRoutingRef.current, audioRouteSnapRef.current);
@@ -929,27 +901,28 @@ export default function StudioScreen() {
         if (!fresh.ok) {
           Alert.alert('Запись', fresh.reason);
         } else {
-        const ts  = Date.now();
-        const ext = uri.split('.').pop() ?? 'm4a';
-        const dst = `${STUDIO_DIR}track_${ts}.${ext}`;
-        await FileSystem.makeDirectoryAsync(STUDIO_DIR, { intermediates: true });
-        await FileSystem.moveAsync({ from: fresh.uri, to: dst });
+          const ts  = Date.now();
+          const ext = uri.split('.').pop() ?? 'm4a';
+          const dst = `${STUDIO_DIR}track_${ts}.${ext}`;
+          await FileSystem.makeDirectoryAsync(STUDIO_DIR, { intermediates: true });
+          await FileSystem.moveAsync({ from: fresh.uri, to: dst });
 
-        const idx   = currentSession.tracks.length;
-        const track: Track = {
-          id:       `t_${ts}`,
-          uri:      dst,
-          label:    TRACK_LABELS[idx] ?? `Track ${idx + 1}`,
-          color:    TRACK_COLORS[idx % TRACK_COLORS.length],
-          // Единственная компенсация латентности: сдвиг дорожки раньше на prerollMs.
-          offsetMs: idx > 0 ? prerollRef.current : 0,
-          gain:     1,
-        };
-        const updated: Session = { ...currentSession, tracks: [...currentSession.tracks, track] };
-        const next = currentSessions.map(s => s.id === updated.id ? updated : s);
-        setSessions(next);
-        setActiveSession(updated);
-        await saveSessions(next);
+          const latest = activeSessionRef.current ?? currentSession;
+          const idx = latest.tracks.length;
+          const track: Track = {
+            id:       `t_${ts}`,
+            uri:      dst,
+            label:    TRACK_LABELS[idx] ?? `Track ${idx + 1}`,
+            color:    TRACK_COLORS[idx % TRACK_COLORS.length],
+            // Единственная компенсация латентности: сдвиг дорожки раньше на prerollMs.
+            offsetMs: idx > 0 ? prerollRef.current : 0,
+            gain:     1,
+          };
+          const updated: Session = { ...latest, tracks: [...latest.tracks, track] };
+          const next = sessionsRef.current.map(s => s.id === updated.id ? updated : s);
+          setSessions(next);
+          setActiveSession(updated);
+          await saveSessions(next);
         }
       } else if (!uri) {
         Alert.alert(
@@ -960,10 +933,12 @@ export default function StudioScreen() {
         );
       }
     } catch (e) {
+      recRef.current = null;
+      Alert.alert('Не удалось сохранить запись', String(e));
+    } finally {
       setIsRecording(false);
       setRecInBackground(false);
-      Alert.alert('Stop error', String(e));
-    } finally {
+      isRecordingRef.current = false;
       stoppingRecRef.current = false;
     }
   }, [saveSessions, killAllSounds]);
@@ -972,7 +947,9 @@ export default function StudioScreen() {
   const updateTrackOffset = useCallback(async (track: Track, delta: number) => {
     const sess = activeSessionRef.current;
     if (!sess) return;
-    const newOffset = Math.max(-1000, Math.min(1000, (track.offsetMs ?? 0) + delta));
+    const current = sess.tracks.find(t => t.id === track.id);
+    if (!current) return;
+    const newOffset = Math.max(-1200, Math.min(1200, (current.offsetMs ?? 0) + delta));
     const updatedTracks = sess.tracks.map(t =>
       t.id === track.id ? { ...t, offsetMs: newOffset } : t
     );
@@ -980,31 +957,26 @@ export default function StudioScreen() {
     const next = sessionsRef.current.map(s => s.id === updated.id ? updated : s);
     setSessions(next);
     setActiveSession(updated);
+    activeSessionRef.current = updated;
+    liveResyncTrackOffsets(updated, track.id);
     await saveSessions(next);
-    liveResyncTrackOffsets(updated);
-    // Ручная калибровка дорожки 2+ — это и есть пресет для следующей записи.
-    const idx = sess.tracks.findIndex(t => t.id === track.id);
-    if (idx > 0 && newOffset > 0) await savePreroll(newOffset);
-  }, [saveSessions, liveResyncTrackOffsets, savePreroll]);
+  }, [saveSessions, liveResyncTrackOffsets]);
 
   const updateTrackGain = useCallback(async (track: Track, delta: number) => {
     const sess = activeSessionRef.current;
     if (!sess) return;
-    const cur = typeof track.gain === 'number' && Number.isFinite(track.gain) ? track.gain : 1;
+    const cur = sess.tracks.find(t => t.id === track.id)?.gain ?? 1;
     const nextG = Math.round(Math.max(0, Math.min(2, cur + delta)) * 100) / 100;
     const updatedTracks = sess.tracks.map(t => (t.id === track.id ? { ...t, gain: nextG } : t));
     const updated: Session = { ...sess, tracks: updatedTracks };
     const next = sessionsRef.current.map(s => s.id === updated.id ? updated : s);
     setSessions(next);
     setActiveSession(updated);
+    activeSessionRef.current = updated;
+    updatePreview(updated);
     await saveSessions(next);
-    const idx = allSoundTrackIds.current.indexOf(track.id);
-    if (idx >= 0 && allSounds.current[idx] && !mutedRef.current[track.id]) {
-      allSounds.current[idx].setStatusAsync({ volume: Math.min(1, nextG) }).catch(() => {});
-    }
-  }, [saveSessions]);
+  }, [saveSessions, updatePreview]);
 
-  /* ── Загрузить минус (первая дорожка) из файла ── */
   const loadMinusTrack = useCallback(async () => {
     const sess = activeSessionRef.current;
     if (!sess) {
@@ -1031,6 +1003,8 @@ export default function StudioScreen() {
       };
 
       const apply = async () => {
+        killSolo();
+        await killAllSounds();
         const latest = activeSessionRef.current;
         if (!latest) return;
         let nextTracks: Track[];
@@ -1065,7 +1039,7 @@ export default function StudioScreen() {
     } catch (e) {
       Alert.alert('Импорт', String(e));
     }
-  }, [saveSessions]);
+  }, [saveSessions, killSolo, killAllSounds]);
 
   /* ── Reset all per-track offsets to defaults ── */
   const resetAllOffsets = useCallback(async () => {
@@ -1080,8 +1054,9 @@ export default function StudioScreen() {
     const next = sessionsRef.current.map(s => s.id === updated.id ? updated : s);
     setSessions(next);
     setActiveSession(updated);
-    await saveSessions(next);
+    activeSessionRef.current = updated;
     liveResyncTrackOffsets(updated);
+    await saveSessions(next);
   }, [saveSessions, liveResyncTrackOffsets]);
 
   /* ── Session CRUD ── */
@@ -1123,6 +1098,7 @@ export default function StudioScreen() {
         text: 'Delete', style: 'destructive',
         onPress: async () => {
           if (soloTrackId === trackId) killSolo();
+          await killAllSounds();
           const latest = activeSessionRef.current ?? cur;
           const track = latest.tracks.find(t => t.id === trackId);
           if (track) await FileSystem.deleteAsync(track.uri, { idempotent: true }).catch(() => {});
@@ -1133,7 +1109,7 @@ export default function StudioScreen() {
         },
       },
     ]);
-  }, [saveSessions, soloTrackId, killSolo]);
+  }, [saveSessions, soloTrackId, killSolo, killAllSounds]);
 
   const applyRename = useCallback(async () => {
     if (!renameTarget || !renameText.trim()) { setRenameTarget(null); return; }
@@ -1155,7 +1131,10 @@ export default function StudioScreen() {
   }, [renameTarget, renameText, saveSessions]);
 
   /* ── Export ── */
-  const openExport = useCallback(() => setShowExport(true), []);
+  const openExport = useCallback(() => {
+    setMixStereo(qualityRef.current.channels === 2);
+    setShowExport(true);
+  }, []);
 
   const shareTrack = useCallback(async (track: Track, sessionName: string) => {
     setExportingId(track.id);
@@ -1180,24 +1159,22 @@ export default function StudioScreen() {
     setMixState('loading');
     setMixProgress('Reading tracks…');
     try {
+      const audible = session.tracks.filter(t => mixGain(t, !!mutedRef.current[t.id]) > 0);
+      if (!audible.length) throw new Error('Включите звук хотя бы одной дорожки');
       const tracksB64: string[] = [];
-      for (const t of session.tracks) {
+      for (const t of audible) {
         const b64 = await FileSystem.readAsStringAsync(t.uri, { encoding: FileSystem.EncodingType.Base64 });
         tracksB64.push(b64);
       }
 
       // Build self-contained HTML that mixes audio via Web Audio API
       const tracksJson = JSON.stringify(tracksB64);
-      const offsets = session.tracks.map(t => t.offsetMs ?? 0);
-      const gains = session.tracks.map(t => {
-        let g = (typeof t.gain === 'number' && Number.isFinite(t.gain)) ? t.gain : 1;
-        g = Math.max(0, Math.min(2, g));
-        if (mutedRef.current[t.id]) g = 0;
-        return g;
-      });
+      const offsets = audible.map(t => t.offsetMs ?? 0);
+      const gains = audible.map(t => mixGain(t, false));
       const offsetsJson = JSON.stringify(offsets);
       const gainsJson = JSON.stringify(gains);
-      const stereo   = qualityRef.current.channels === 2 ? 'true' : 'false';
+      const stereo = mixStereo ? 'true' : 'false';
+      const sampleRate = qualityRef.current.sampleRate;
       const bitDepth = mixBitDepth;
       const html = `<!DOCTYPE html><html><body><script>
 (function(){
@@ -1239,26 +1216,19 @@ function ab64(buf){
   return btoa(s);
 }
 function post(obj){window.ReactNativeWebView.postMessage(JSON.stringify(obj));}
-function normArr(arr){
-  var mx=0;
-  for(var i=0;i<arr.length;i++) if(Math.abs(arr[i])>mx) mx=Math.abs(arr[i]);
-  if(mx>1) for(var i=0;i<arr.length;i++) arr[i]/=mx;
-}
-
 (async function(){
   try{
     var tracks=${tracksJson};
     var offsets=${offsetsJson};
     var gains=${gainsJson};
     post({type:'progress',msg:'Decoding '+tracks.length+' tracks…'});
-    var actx=new (window.AudioContext||window.webkitAudioContext)();
+    var actx=new OfflineAudioContext(1,1,${sampleRate});
     var buffers=[];
     for(var i=0;i<tracks.length;i++){
       post({type:'progress',msg:'Decoding track '+(i+1)+' of '+tracks.length+'…'});
       var decoded=await actx.decodeAudioData(b64ToAB(tracks[i]));
       buffers.push(decoded);
     }
-    await actx.close();
     var sr=buffers[0].sampleRate;
     var maxOut=0;
     for(var i=0;i<buffers.length;i++){
@@ -1271,24 +1241,26 @@ function normArr(arr){
     post({type:'progress',msg:'Mixing '+maxOut+' samples (offsets + VOL)…'});
     var mixL=new Float32Array(maxOut);
     var mixR=STEREO?new Float32Array(maxOut):null;
-    for(var s=0;s<maxOut;s++){
-      var accL=0,accR=0;
-      for(var b=0;b<buffers.length;b++){
-        var d=Math.round((offsets[b]||0)*sr/1000);
-        var g=(gains[b]!=null)?gains[b]:1;
-        if(g===0)continue;
-        var len=buffers[b].length;
-        var fi=s+d;
-        if(fi<0||fi>=len)continue;
-        var L0=buffers[b].getChannelData(0);
-        var R0=STEREO?(buffers[b].numberOfChannels>1?buffers[b].getChannelData(1):L0):null;
-        accL+=g*L0[fi];
-        if(STEREO&&mixR&&R0) accR+=g*R0[fi];
+    // Fetch channels and convert milliseconds once per track.
+    for(var b=0;b<buffers.length;b++){
+      var g=gains[b];
+      if(!g)continue;
+      var d=Math.round(offsets[b]*sr/1000);
+      var left=buffers[b].getChannelData(0);
+      var right=buffers[b].numberOfChannels>1?buffers[b].getChannelData(1):left;
+      for(var fi=Math.max(0,d);fi<left.length;fi++){
+        var out=fi-d;
+        mixL[out]+=g*(STEREO?left[fi]:(left[fi]+right[fi])*0.5);
+        if(mixR)mixR[out]+=g*right[fi];
       }
-      mixL[s]=accL;
-      if(STEREO&&mixR) mixR[s]=accR;
     }
-    normArr(mixL); if(STEREO&&mixR) normArr(mixR);
+    // Linked limiter preserves stereo balance.
+    var peak=1;
+    for(var j=0;j<maxOut;j++)peak=Math.max(peak,Math.abs(mixL[j]),mixR?Math.abs(mixR[j]):0);
+    if(peak>1)for(var j=0;j<maxOut;j++){
+      mixL[j]/=peak;
+      if(mixR)mixR[j]/=peak;
+    }
     post({type:'progress',msg:'Encoding WAV ('+(STEREO?'Stereo':'Mono')+')…'});
     var wav=encodeWAV(mixL,mixR,sr);
     post({type:'mix_done',data:ab64(wav)});
@@ -1306,7 +1278,7 @@ function normArr(arr){
       setMixState('error');
       setMixProgress(String(e));
     }
-  }, []);
+  }, [mixBitDepth, mixStereo]);
 
   const handleMixerMessage = useCallback(async (event: { nativeEvent: { data: string } }) => {
     try {
@@ -1346,13 +1318,19 @@ function normArr(arr){
         setMixState('error');
         setMixProgress(msg.msg);
       }
-    } catch {}
+    } catch (error) {
+      setMixHtml(null);
+      setMixState('error');
+      setMixProgress(String(error));
+      Alert.alert('Ошибка сохранения микса', String(error));
+    }
   }, []);
 
   /* ── Render session list item ── */
   const renderSessionItem = ({ item }: { item: Session }) => (
     <TouchableOpacity
       style={[styles.sessionItem, activeSession?.id === item.id && styles.sessionItemActive]}
+      disabled={isRecording || startingTrack}
       onPress={() => { setActiveSession(item); killSolo(); killAllSounds(); }}
       onLongPress={() =>
         Alert.alert(item.name, 'Выберите действие', [
@@ -1374,7 +1352,7 @@ function normArr(arr){
         ))}
         {item.tracks.length > 6 && <Text style={styles.moreDots}>+{item.tracks.length - 6}</Text>}
       </View>
-      <TouchableOpacity onPress={() => deleteSession(item.id)} style={styles.deleteBtn}>
+      <TouchableOpacity disabled={isRecording || startingTrack} onPress={() => deleteSession(item.id)} style={styles.deleteBtn}>
         <Ionicons name="trash-outline" size={18} color="#c0392b" />
       </TouchableOpacity>
     </TouchableOpacity>
@@ -1428,7 +1406,7 @@ function normArr(arr){
               <TouchableOpacity onPress={() => setShowQuality(true)} style={styles.headerIconBtn} hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
                 <Ionicons name="settings-outline" size={18} color="#7c4dff" />
               </TouchableOpacity>
-              <TouchableOpacity onPress={() => setShowNewModal(true)} style={styles.addBtn}>
+              <TouchableOpacity disabled={isRecording || startingTrack} onPress={() => setShowNewModal(true)} style={styles.addBtn}>
                 <Ionicons name="add" size={20} color="#00e676" />
                 <Text style={styles.addBtnText}>NEW</Text>
               </TouchableOpacity>
@@ -1452,7 +1430,7 @@ function normArr(arr){
         {activeSession && (
         <View style={[styles.section, styles.projectSection]}>
           <View style={styles.sectionHeader}>
-            <TouchableOpacity onPress={closeProject} style={styles.projectBackBtn} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <TouchableOpacity disabled={isRecording || startingTrack} onPress={closeProject} style={styles.projectBackBtn} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
               <Ionicons name="chevron-back" size={22} color="#888" />
             </TouchableOpacity>
             <View style={styles.projectTitleWrap}>
@@ -1489,13 +1467,13 @@ function normArr(arr){
                 allPlayPos={allPlayPos}
                 allPlayDur={allPlayDur}
                 isPlayingAll={playingAll}
-                onSoloToggle={toggleSolo}
+                onSoloToggle={t => { if (!isRecording) void toggleSolo(t); }}
                 onMuteToggle={toggleMute}
                 onSeek={handleSoloSeek}
                 onScrubStart={beginSoloScrub}
                 onScrubEnd={endSoloScrub}
                 onRename={(t) => { setRenameTarget({ type: 'track', id: t.id }); setRenameText(t.label); }}
-                onDelete={(t) => deleteTrack(t.id)}
+                onDelete={(t) => { if (!isRecording) deleteTrack(t.id); }}
                 onOffsetChange={updateTrackOffset}
                 gain={typeof item.gain === 'number' && Number.isFinite(item.gain) ? item.gain : 1}
                 onGainChange={updateTrackGain}
@@ -1503,7 +1481,9 @@ function normArr(arr){
             )}
             ListFooterComponent={
               <View style={styles.projectFooter}>
-                {isRecording ? (
+                {startingTrack ? (
+                  <Text style={styles.recWarnNote}>Подготавливаем микрофон и дорожки…</Text>
+                ) : isRecording ? (
                   <>
                     <View style={styles.recordingRow}>
                       <Animated.View style={[styles.recDot, { opacity: dotOpacity }]} />
@@ -1579,10 +1559,6 @@ function normArr(arr){
                     </View>
                     {activeSession.tracks.length > 0 && (
                       <View style={styles.bottomRow}>
-                        <TouchableOpacity onPress={() => setShowQuality(true)} style={styles.qualityChip}>
-                          <Ionicons name="settings-outline" size={13} color="#7c4dff" />
-                          <Text style={styles.qualityChipText}>{presetLabel(quality)}</Text>
-                        </TouchableOpacity>
                         <TouchableOpacity onPress={openExport} style={styles.exportBtn}>
                           <Ionicons name="share-outline" size={15} color="#ffeb3b" />
                           <Text style={styles.exportBtnText}>EXPORT ({activeSession.tracks.length})</Text>
@@ -1745,10 +1721,10 @@ function normArr(arr){
                       </Text>
                     </TouchableOpacity>
                   ))}
-                  <TouchableOpacity onPress={() => setMixBitDepth(mixBitDepth)}
+                  <TouchableOpacity onPress={() => setMixStereo(v => !v)}
                     style={[styles.fmtBtn, { borderColor: '#7c4dff44' }]}>
                     <Text style={[styles.fmtBtnText, { color: '#7c4dff' }]}>
-                      {quality.channels === 2 ? 'Stereo' : 'Mono'}
+                      {mixStereo ? 'Stereo' : 'Mono'}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -1765,12 +1741,12 @@ function normArr(arr){
                   <View style={{ flex: 1 }}>
                     <Text style={styles.mixAllText}>
                       {mixState === 'idle'
-                        ? `Merge all → WAV ${mixBitDepth}-bit ${quality.channels === 2 ? 'Stereo' : 'Mono'}`
+                        ? `Merge all → WAV ${mixBitDepth}-bit ${mixStereo ? 'Stereo' : 'Mono'}`
                         : mixProgress}
                     </Text>
                     {mixState === 'idle' && (
                       <Text style={styles.mixAllSub}>
-                        {quality.sampleRate / 1000} kHz · {mixBitDepth}-bit · {quality.channels === 2 ? 'Stereo' : 'Mono'}
+                        {quality.sampleRate / 1000} kHz · {mixBitDepth}-bit · {mixStereo ? 'Stereo' : 'Mono'}
                       </Text>
                     )}
                   </View>
@@ -1869,9 +1845,9 @@ function normArr(arr){
               <View style={styles.settingsSection}>
                 <Text style={styles.settingsSectionLabel}>② Задержка дорожек (мс)</Text>
                 <Text style={styles.settingsSectionHint}>
-                  Дорожки 2+ сдвигаются на эту величину, чтобы попасть в минус.
-                  Одна цифра на все овердабы (не копится от дорожки к дорожке).
-                  Запаздывает — увеличь, опережает — уменьши. Пресеты: провод {PREROLL_MS_WIRED}, BT {PREROLL_MS_BLUETOOTH}.
+                  Для новых дублей. Если звук запаздывает, увеличьте значение. Ноль отключает компенсацию.
+                  На дорожке «+» сдвигает звук раньше, «−» позже, шаг 5 мс. Удерживайте число для сброса.
+                  Ручная правка действует только на выбранную дорожку.
                 </Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 16 }}>
                   <TouchableOpacity onPress={() => savePreroll(Math.max(0, prerollMs - 20))}
@@ -1885,6 +1861,10 @@ function normArr(arr){
                   </TouchableOpacity>
                 </View>
                 <View style={styles.latencyPresetRow}>
+                  <TouchableOpacity onPress={() => savePreroll(0)}
+                    style={[styles.latencyPresetChip, prerollMs === 0 && styles.latencyPresetChipActive]}>
+                    <Text style={styles.latencyPresetText}>0 мс</Text>
+                  </TouchableOpacity>
                   <TouchableOpacity onPress={() => savePreroll(PREROLL_MS_WIRED)}
                     style={[styles.latencyPresetChip, prerollMs === PREROLL_MS_WIRED && styles.latencyPresetChipActive]}>
                     <Text style={[styles.latencyPresetText, prerollMs === PREROLL_MS_WIRED && { color: '#00e676' }]}>Провод {PREROLL_MS_WIRED}</Text>
@@ -2018,7 +1998,7 @@ function normArr(arr){
 
       {/* Hidden mixer WebView */}
       {mixHtml && (
-        <WebView
+        <WebView<object>
           ref={mixerRef}
           source={{ html: mixHtml }}
           onMessage={handleMixerMessage}

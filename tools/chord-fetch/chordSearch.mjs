@@ -1,6 +1,7 @@
 /**
  * Live catalog search: AmDm + Ultimate Guitar (dev-proxy POST /search).
  */
+import { searchUgByQuery } from './ugFetch.mjs';
 import * as cheerio from 'cheerio';
 import {
   AMDM_FETCH_UA,
@@ -10,7 +11,7 @@ import {
 } from './amdmFetch.mjs';
 import { searchParsedStore } from './parsedChordStore.mjs';
 
-const MAX_PER_PROVIDER = 16;
+const MAX_PER_PROVIDER = 40;
 const AMDM_SEARCH_ATTEMPTS = 3;
 
 function normalizeMatch(s) {
@@ -55,9 +56,10 @@ function parseAmdmSongUrl(href) {
   };
 }
 
-async function fetchAmdmSearchHtml(q) {
+async function fetchAmdmSearchHtml(q, signal) {
   const searchUrl = `https://amdm.ru/search/?q=${encodeURIComponent(q)}`;
   const res = await fetch(searchUrl, {
+    signal,
     headers: { 'User-Agent': AMDM_FETCH_UA, Accept: 'text/html' },
     redirect: 'follow',
   });
@@ -79,7 +81,9 @@ function parseAmdmSearchHtml(html, query) {
     if (!parsed || seen.has(parsed.url)) return;
     seen.add(parsed.url);
     const linkText = $(el).text().replace(/\s+/g, ' ').trim();
-    let artist = slugToLabel(parsed.artistSlug);
+    const artistLink = $(el).closest('tr').find('td.artist_name a.artist').first();
+    let artist = (artistLink.attr('href') !== href && artistLink.text().replace(/\s+/g, ' ').trim())
+      || slugToLabel(parsed.artistSlug);
     let title = slugToLabel(parsed.titleSlug);
     if (linkText.includes(' — ')) {
       const [a, t] = linkText.split(' — ').map(s => s.trim());
@@ -106,7 +110,7 @@ function parseAmdmSearchHtml(html, query) {
 }
 
 /** Search amdm.ru HTML index for a free-text query. */
-export async function searchAmdmByQuery(query) {
+export async function searchAmdmByQuery(query, signal = AbortSignal.timeout(4200)) {
   const q = String(query ?? '').trim();
   if (q.length < 2) return [];
 
@@ -117,7 +121,8 @@ export async function searchAmdmByQuery(query) {
   for (const phrase of phrases) {
     let html;
     try {
-      const fetched = await fetchAmdmSearchHtml(phrase);
+      if (signal.aborted) break;
+      const fetched = await fetchAmdmSearchHtml(phrase, signal);
       if (!fetched.ok) continue;
       html = fetched.html;
     } catch {
@@ -167,7 +172,7 @@ export async function handleChordSearchRequest(body) {
   );
 
   const tasks = [];
-  tasks.push(Promise.resolve(searchParsedStore(q, limit)));
+  tasks.push(Promise.resolve().then(() => searchParsedStore(q, limit).filter(r => want.has(r.provider))));
   if (want.has('amdm')) {
     tasks.push(
       searchAmdmByQuery(q).then(rows =>
@@ -179,8 +184,10 @@ export async function handleChordSearchRequest(body) {
     tasks.push(searchUgByQuery(q));
   }
 
-  const chunks = await Promise.all(tasks);
-  const merged = dedupeRemoteResults(chunks.flat());
+  const chunks = await Promise.allSettled(tasks);
+  const merged = dedupeRemoteResults(chunks.flatMap(result =>
+    result.status === 'fulfilled' ? result.value : [],
+  ));
   merged.sort((a, b) => b.score - a.score);
 
   return {

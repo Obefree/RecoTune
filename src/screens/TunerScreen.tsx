@@ -1,3 +1,4 @@
+import { captureInProgress } from '../utils/playbackAudioMode';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity,
@@ -27,7 +28,7 @@ import {
   PITCH_CHART_MAX_POINTS,
   TUNER_CHART_WINDOW_MS,
 } from '../utils/pitchChartHistory';
-import { TunerPitchDisplay, TUNER_DISPLAY_UI_MS } from '../utils/tunerDisplay';
+import { TunerPitchDisplay } from '../utils/tunerDisplay';
 import { clampMetronomeBpm, METRONOME_BPM_DEFAULT } from '../utils/metronomeClick';
 
 const MAX_REGISTERED = 64;
@@ -49,7 +50,7 @@ export default function TunerScreen() {
   const { locale, setLocale, t } = useLocale();
   const { width: windowW, height: windowH } = useWindowDimensions();
   const tunerPickerScrollMaxH = Math.max(200, Math.round(windowH * 0.58) - insets.bottom - 32);
-  const needleBlockH = Math.round((windowW - 32) * 0.58) + MINI_STRIP_H + NEEDLE_PAD;
+  const needleBlockH = Math.round(Math.min(windowW - 48, 380) * 0.56) + MINI_STRIP_H + NEEDLE_PAD;
   const mainCardMinH = Math.max(needleBlockH, TUNER_CHART_BLOCK_MIN_H);
 
   const [isActive, setIsActive]       = useState(false);
@@ -77,7 +78,7 @@ export default function TunerScreen() {
     return { minHz: Math.max(28, lo * 0.75), maxHz: Math.min(1400, hi * 2.2) };
   })();
 
-  const webViewRef      = useRef<WebView>(null);
+  const webViewRef      = useRef<WebView<object>>(null);
   const [clickOn, setClickOn] = useState(false);
   const [clickBpm, setClickBpm] = useState(METRONOME_BPM_DEFAULT);
   const [soundingHz, setSoundingHz] = useState<number | null>(null);
@@ -86,7 +87,7 @@ export default function TunerScreen() {
   const pulseLoop       = useRef<Animated.CompositeAnimation | null>(null);
   const tunerDisplayRef = useRef(new TunerPitchDisplay());
   const lastChartPtMsRef = useRef(0);
-  const lastUiFlushMsRef = useRef(0);
+
   useEffect(() => {
     if (isActive) {
       pulseLoop.current = Animated.loop(Animated.sequence([
@@ -107,35 +108,41 @@ export default function TunerScreen() {
   const handleMessage = useCallback((msg: PitchMessage) => {
     if (msg.type === 'ready') {
       setError(null);
+      lastChartPtMsRef.current = 0;
+      committedStringRef.current = null;
+      setNote(null); setFrequency(null); setActiveStringNumber(null);
+      sungDetectorRef.current.reset();
+      tunerDisplayRef.current.reset();
+      setHistory([]); setRegisteredEvents([]);
     } else if (msg.type === 'pitch' && msg.frequency && msg.note) {
       const raw = msg.rawFrequency ?? msg.frequency;
-      const ts = Date.now();
+      const ts = msg.t ?? Date.now();
       const disp = tunerDisplayRef.current.process(raw, ts, msg.yinConfidence);
-      if (!disp) return;
+      if (!disp) {
+        committedStringRef.current = null;
+        setNote(null); setFrequency(null); setActiveStringNumber(null);
+        return;
+      }
 
       setSignalLevel(msg.signal ?? 0);
 
-      const flushUi = ts - lastUiFlushMsRef.current >= TUNER_DISPLAY_UI_MS;
-      if (flushUi) {
-        lastUiFlushMsRef.current = ts;
-        const n: NoteState = {
-          name: disp.name,
-          octave: disp.octave,
-          cents: disp.cents,
-          displayCents: disp.displayCents,
-          frequency: disp.frequency,
-        };
-        setFrequency(disp.frequency);
-        setNote(n);
+      const n: NoteState = {
+        name: disp.name,
+        octave: disp.octave,
+        cents: disp.cents,
+        displayCents: disp.displayCents,
+        frequency: disp.frequency,
+      };
+      setFrequency(disp.frequency);
+      setNote(n);
 
-        const match = findNearestStringWithHysteresis(
-          disp.frequency, tuning.strings, committedStringRef.current,
-        );
-        const nextString = match && match.distance < 60 ? match.stringDef.string : null;
-        if (nextString !== committedStringRef.current) {
-          committedStringRef.current = nextString;
-          setActiveStringNumber(nextString);
-        }
+      const match = findNearestStringWithHysteresis(
+        disp.frequency, tuning.strings, committedStringRef.current,
+      );
+      const nextString = match && match.distance < 60 ? match.stringDef.string : null;
+      if (nextString !== committedStringRef.current) {
+        committedStringRef.current = nextString;
+        setActiveStringNumber(nextString);
       }
 
       const chartMidi = disp.chartDisplayMidi;
@@ -182,52 +189,56 @@ export default function TunerScreen() {
           return next.length > MAX_REGISTERED ? next.slice(-MAX_REGISTERED) : next;
         });
       }
-    } else if (msg.type === 'signal') {
-      sungDetectorRef.current.process({ frequency: null, signal: msg.signal ?? 0 });
-      tunerDisplayRef.current.reset();
-      lastUiFlushMsRef.current = 0;
+    } else if (msg.type === 'signal' || msg.type === 'silent') {
+      const ts = msg.t ?? Date.now();
+      sungDetectorRef.current.process({ frequency: null, signal: msg.signal ?? 0, ts });
+      setSignalLevel(msg.signal ?? 0);
+      if (tunerDisplayRef.current.hasSignal(ts)) return;
       committedStringRef.current = null;
-      setNote(null); setFrequency(null); setSignalLevel(msg.signal ?? 0); setActiveStringNumber(null);
-    } else if (msg.type === 'silent') {
-      sungDetectorRef.current.process({ frequency: null, signal: 0 });
-      tunerDisplayRef.current.reset();
-      lastUiFlushMsRef.current = 0;
-      committedStringRef.current = null;
-      setNote(null); setFrequency(null); setSignalLevel(0); setActiveStringNumber(null);
+      setNote(null); setFrequency(null); setActiveStringNumber(null);
     } else if (msg.type === 'error') {
       setError(msg.message ?? t('micError')); setIsActive(false);
     }
   }, [t, tuning]);
 
+  const micRequest = useRef(0);
   const start = useCallback(async () => {
+    const request = ++micRequest.current;
+    if (captureInProgress()) {
+      setError('Микрофон занят записью. Сначала остановите её.');
+      return;
+    }
     const { status } = await Audio.requestPermissionsAsync();
+    if (request !== micRequest.current) return;
     if (status !== 'granted') { setError(t('micDenied')); return; }
     setError(null); setHistory([]); setRegisteredEvents([]);
     sungDetectorRef.current.reset();
     tunerDisplayRef.current.reset();
     committedStringRef.current = null;
     lastChartPtMsRef.current = 0;
-    lastUiFlushMsRef.current = 0;
     setActiveStringNumber(null);
     setIsActive(true);
   }, [t]);
 
   const stop = useCallback(() => {
+    micRequest.current++;
     webViewRef.current?.injectJavaScript('window.stopTuner && window.stopTuner(); true;');
     sungDetectorRef.current.reset();
     tunerDisplayRef.current.reset();
     committedStringRef.current = null;
-    lastUiFlushMsRef.current = 0;
     setIsActive(false); setNote(null); setFrequency(null); setSignalLevel(0); setActiveStringNumber(null);
   }, []);
 
-  useFocusEffect(useCallback(() => () => {
-    stop();
-    stopMetronomeClick();
-    void stopReferenceTone();
-    setClickOn(false);
-    setSoundingHz(null);
-  }, [stop]));
+  useFocusEffect(useCallback(() => {
+    void start();
+    return () => {
+      stop();
+      stopMetronomeClick();
+      void stopReferenceTone();
+      setClickOn(false);
+      setSoundingHz(null);
+    };
+  }, [start, stop]));
 
   const playStringTone = useCallback((hz: number) => {
     if (soundingHz === hz) {
@@ -329,7 +340,7 @@ export default function TunerScreen() {
             />
           ) : (
             <>
-              <TunerNeedle cents={isActive && note ? note.displayCents : null} color={tuneColor} />
+              <TunerNeedle cents={isActive && note ? note.displayCents : null} />
               <MiniCentsStrip history={history} />
             </>
           )}
@@ -347,8 +358,8 @@ export default function TunerScreen() {
           <View style={styles.centsBlock}>
             <Text style={[styles.centsVal, { color: note && isActive ? tuneColor : '#2a2a3a' }]}>
               {note && isActive
-                ? `${displayCents > 0 ? '+' : ''}${Math.round(displayCents)}`
-                : '0'}
+                ? `${note.cents > 0 ? '+' : ''}${Math.round(displayCents)}`
+                : '–'}
               <Text style={styles.centsSuffix}> ¢</Text>
             </Text>
             <View style={styles.statusRow}>

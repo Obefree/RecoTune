@@ -108,6 +108,7 @@ function stablePesniUserIdFromNames(artist: string, title: string, slug?: string
 }
 
 export function pesniSlugFromResultId(id: string): string | null {
+  if (id.startsWith('remote_pesni_')) return id.slice('remote_pesni_'.length) || null;
   if (!id.startsWith(PESNI_RU_TRACK_ID_PREFIX)) return null;
   return id.slice(PESNI_RU_TRACK_ID_PREFIX.length) || null;
 }
@@ -144,11 +145,11 @@ async function resolveBestTrackSlug(
   artist: string,
   title: string,
   slugHint?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (slugHint?.trim()) return slugHint.trim();
 
   const queries = [
-    combinedArtistTitle(artist, title),
     title.trim(),
     artist.trim() ? `${artist.trim()} ${title.trim()}` : title.trim(),
   ].filter((q, i, arr) => q.length >= 2 && arr.indexOf(q) === i);
@@ -156,7 +157,7 @@ async function resolveBestTrackSlug(
   let best: { slug: string; score: number } | null = null;
 
   for (const q of queries) {
-    const { tracks } = await pesniRuSearch(q, { type: 'tracks', limit: 15 });
+    const { tracks } = await pesniRuSearch(q, { type: 'tracks', limit: 50, signal });
     for (const t of tracks ?? []) {
       const score = scorePesniTrack(t, artist, title);
       if (!best || score > best.score) best = { slug: t.slug, score };
@@ -174,9 +175,10 @@ async function resolveBestTrackSlug(
 export async function fetchPesniRuTrackBySlug(
   slug: string,
   onProgress?: PesniFetchProgress,
+  signal?: AbortSignal,
 ): Promise<SongDetail> {
   onProgress?.('search', slug);
-  const track = await pesniRuGetTrack(slug);
+  const track = await pesniRuGetTrack(slug, signal);
   const sourceUrl = `https://pesni.ru/songs/${slug}`;
   onProgress?.('verify');
   const payload = pesniTrackToPayload(track, sourceUrl);
@@ -195,6 +197,7 @@ export async function fetchPesniRuChordSheet(
   title: string,
   onProgress?: PesniFetchProgress,
   slugHint?: string,
+  signal?: AbortSignal,
 ): Promise<SongDetail> {
   const cached = await getChordCache('pesni_ru', artist, title);
   if (cached?.lyrics && isVerifiedChordProLyrics(cached.lyrics)) {
@@ -203,8 +206,8 @@ export async function fetchPesniRuChordSheet(
   }
 
   onProgress?.('search');
-  const slug = await resolveBestTrackSlug(artist, title, slugHint);
-  return fetchPesniRuTrackBySlug(slug, onProgress);
+  const slug = await resolveBestTrackSlug(artist, title, slugHint, signal);
+  return fetchPesniRuTrackBySlug(slug, onProgress, signal);
 }
 
 export const pesniRuProvider: SongProvider = {

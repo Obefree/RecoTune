@@ -1,0 +1,14 @@
+// Android Gradle Plugin can set CMAKE_OBJECT_PATH_MAX=1024, but the SDK's
+// Windows Ninja still fails to create object directories beyond MAX_PATH.
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.library') {
+        project.android.defaultConfig.externalNativeBuild.cmake.arguments('-DCMAKE_OBJECT_PATH_MAX=240')
+    }
+    project.pluginManager.withPlugin('com.android.application') {
+        // RN's generated component target names alone can take 100 characters.
+        // Keep the staging area short, separate for each checkout.
+        def key = Integer.toHexString(project.projectDir.absolutePath.hashCode())
+        project.android.externalNativeBuild.cmake.buildStagingDirectory = new File(gradle.gradleUserHomeDir, "rt-$key")
+        project.android.defaultConfig.externalNativeBuild.cmake.arguments('-DCMAKE_OBJECT_PATH_MAX=248')
+    }
+}

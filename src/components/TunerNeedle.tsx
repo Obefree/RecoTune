@@ -1,173 +1,268 @@
-import React, { useEffect, useRef } from 'react';
-import { View, StyleSheet, Text, Animated, useWindowDimensions } from 'react-native';
+import React from 'react';
+import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import Svg, { Line, Path } from 'react-native-svg';
+import Animated, {
+  interpolateColor, useAnimatedStyle, useDerivedValue, useFrameCallback, useSharedValue, type FrameInfo,
+} from 'react-native-reanimated';
+import { stepNeedle } from '../utils/needleMotion';
 
-function centsToAngle(cents: number) {
-  return (cents / 50) * 50;
+/** Half-circle. 0¢ is straight up, ±50¢ are the left and right ends. */
+const SWEEP = 90;
+
+const STOPS: { at: number; rgb: [number, number, number] }[] = [
+  { at: 0, rgb: [61, 220, 106] },
+  { at: 6, rgb: [61, 220, 106] },
+  { at: 10, rgb: [245, 208, 0] },
+  { at: 16, rgb: [245, 208, 0] },
+  { at: 22, rgb: [240, 138, 18] },
+  { at: 32, rgb: [240, 138, 18] },
+  { at: 38, rgb: [225, 6, 0] },
+  { at: 50, rgb: [225, 6, 0] },
+];
+
+function mix(a: [number, number, number], b: [number, number, number], t: number) {
+  const u = Math.max(0, Math.min(1, t));
+  const c = a.map((v, i) => Math.round(v + (b[i] - v) * u));
+  return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
 }
 
-function Tick({ angle, length, thick, color, W, H }: {
-  angle: number; length: number; thick: number; color: string; W: number; H: number;
-}) {
-  // Rotate around the bottom-center of the needle (pivot = bottom of the tick)
-  // New Architecture requires transform matrices; avoid transformOrigin string.
-  const rad = (angle * Math.PI) / 180;
-  const pivotX = 0;          // offset from tick center-x to pivot
-  const pivotY = length / 2; // offset from tick center-y to pivot (bottom of tick)
-  const cosA = Math.cos(rad);
-  const sinA = Math.sin(rad);
-  // translate pivot to origin, rotate, translate back
-  const tx = pivotX - cosA * pivotX + sinA * pivotY;
-  const ty = pivotY - sinA * pivotX - cosA * pivotY;
-  return (
-    <View
-      pointerEvents="none"
-      style={{
-        position: 'absolute', bottom: 0,
-        left: W / 2 - thick / 2, width: thick, height: length,
-        backgroundColor: color, borderRadius: thick / 2,
-        transform: [
-          { translateX: tx },
-          { translateY: ty },
-          { rotate: `${angle}deg` },
-        ],
-      }}
-    />
-  );
+function zoneColor(cents: number) {
+  const a = Math.min(50, Math.abs(cents));
+  let i = 1;
+  while (i < STOPS.length && a > STOPS[i].at) i += 1;
+  const lo = STOPS[i - 1];
+  const hi = STOPS[Math.min(i, STOPS.length - 1)];
+  const span = hi.at - lo.at;
+  return span <= 0 ? mix(lo.rgb, hi.rgb, 1) : mix(lo.rgb, hi.rgb, (a - lo.at) / span);
 }
 
-function ArcLabel({ angle, text, color, W, H, R }: {
-  angle: number; text: string; color: string; W: number; H: number; R: number;
-}) {
-  const rad = (angle * Math.PI) / 180;
-  const r2  = R - 22;
-  const cx  = W / 2 + r2 * Math.sin(rad);
-  const cy  = H     - r2 * Math.cos(rad);
-  return (
-    <Text
-      pointerEvents="none"
-      style={{
-        position: 'absolute', left: cx - 12, top: cy - 8,
-        width: 24, textAlign: 'center', color, fontSize: 9, fontWeight: '700',
-      }}
-    >
-      {text}
-    </Text>
-  );
+function pt(deg: number, r: number, cx: number, cy: number) {
+  const rad = (deg * Math.PI) / 180;
+  return [cx + Math.sin(rad) * r, cy - Math.cos(rad) * r] as const;
+}
+
+function arcD(a0: number, a1: number, r: number, cx: number, cy: number) {
+  const [x0, y0] = pt(a0, r, cx, cy);
+  const [x1, y1] = pt(a1, r, cx, cy);
+  return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
 }
 
 interface Props {
   cents: number | null;
-  color: string;
 }
 
-export default function TunerNeedle({ cents, color }: Props) {
-  const { width } = useWindowDimensions();
-  const W = width - 32;
-  const H = W * 0.58;
-  const R = H * 0.92;
+// Only repaint the fixed scale on resize.
+const Dial = React.memo(function Dial({ W, H }: { W: number; H: number }) {
+  const cx = W / 2;
+  const cy = H - 24;
+  const r = Math.min(cx - 16, cy - 14);
+  const band = 9;
 
-  const rotation = useRef(new Animated.Value(0)).current;
+  const slices: { d: string; color: string }[] = [];
+  for (let a = -SWEEP; a < SWEEP; a += 5) {
+    const mid = a + 2.5;
+    slices.push({
+      d: arcD(a + 0.55, a + 4.45, r, cx, cy),
+      color: zoneColor((mid / SWEEP) * 50),
+    });
+  }
 
-  useEffect(() => {
-    const angle = cents !== null ? centsToAngle(cents) : 0;
-    // Input is already smoothed by the 1€ filter, so the spring can be snappy
-    // (low lag) without re-introducing jitter; clamp prevents overshoot.
-    Animated.spring(rotation, {
-      toValue: angle,
-      damping: 17,
-      stiffness: 120,
-      mass: 0.7,
-      overshootClamping: true,
-      useNativeDriver: true,
-    }).start();
-  }, [cents]);
+  const ticks = [];
+  for (let c = -50; c <= 50; c += 5) {
+    const a = (c / 50) * SWEEP;
+    const major = c % 10 === 0;
+    const outer = pt(a, r - band / 2 - 3, cx, cy);
+    const inner = pt(a, r - band / 2 - (major ? 14 : 9), cx, cy);
+    ticks.push({ c, major, x1: outer[0], y1: outer[1], x2: inner[0], y2: inner[1] });
+  }
 
-  const rotate = rotation.interpolate({
-    inputRange: [-50, 50],
-    outputRange: ['-50deg', '50deg'],
+  const labels = [-30, -15, 0, 15, 30].map(c => {
+    const p = pt((c / 50) * SWEEP, r - band / 2 - 28, cx, cy);
+    return { c, x: p[0], y: p[1] };
+  });
+  const scaleBottom = cy;
+  const endLabels = [-50, 50].map(c => {
+    const outward = c > 0 ? 1 : -1;
+    const edge = cx + outward * (r + band / 2);
+    return { c, edge, x: edge - outward * 6 };
   });
 
-  // Tick definitions: [angle, length, thickness, color]
-  const ticks: [number, number, number, string][] = [
-    [-50, 18, 2, '#ff5252'],  // -50 ¢
-    [-40, 10, 1.5, '#555'],
-    [-30, 13, 1.5, '#666'],
-    [-20, 10, 1.5, '#555'],
-    [-10, 10, 1.5, '#555'],
-    [  0, 22, 2.5, '#00e676'], // 0 ¢ center
-    [ 10, 10, 1.5, '#555'],
-    [ 20, 10, 1.5, '#555'],
-    [ 30, 13, 1.5, '#666'],
-    [ 40, 10, 1.5, '#555'],
-    [ 50, 18, 2, '#ff5252'],  // +50 ¢
-    // Half-way minors
-    [-45, 7, 1, '#3a3a4a'],
-    [-35, 7, 1, '#3a3a4a'],
-    [-25, 7, 1, '#3a3a4a'],
-    [-15, 7, 1, '#3a3a4a'],
-    [ -5, 7, 1, '#3a3a4a'],
-    [  5, 7, 1, '#3a3a4a'],
-    [ 15, 7, 1, '#3a3a4a'],
-    [ 25, 7, 1, '#3a3a4a'],
-    [ 35, 7, 1, '#3a3a4a'],
-    [ 45, 7, 1, '#3a3a4a'],
-  ];
-
-  const labels: [number, string, string][] = [
-    [-50, '-50', '#ff525299'],
-    [-25, '-25', '#555'],
-    [  0,  '0', '#00e67699'],
-    [ 25, '+25', '#555'],
-    [ 50, '+50', '#ff525299'],
-  ];
-
   return (
-    <View style={[styles.container, { width: W, height: H }]}>
-      {/* Arc line */}
-      {/* Color zones background — drawn with thin ticks along the arc */}
-      {ticks.map(([a, len, thick, col], i) => (
-        <Tick key={i} angle={a} length={len} thick={thick} color={col} W={W} H={H} />
+    <>
+      <Svg width={W} height={H}>
+        <Path
+          d={arcD(-SWEEP, SWEEP, r, cx, cy)}
+          stroke="#1a2030"
+          strokeWidth={band + 6}
+          fill="none"
+          strokeLinecap="butt"
+        />
+        {slices.map((slice, i) => (
+          <Path key={i} d={slice.d} stroke={slice.color} strokeWidth={band} fill="none" />
+        ))}
+        {ticks.map(tick => (
+          <Line
+            key={tick.c}
+            x1={tick.x1}
+            y1={tick.y1}
+            x2={tick.x2}
+            y2={tick.y2}
+            stroke={tick.major ? '#e8edf4' : '#7d8494'}
+            strokeWidth={tick.major ? 2 : 1.5}
+            strokeLinecap="round"
+          />
+        ))}
+        {endLabels.map(label => (
+          <Line
+            key={`end-${label.c}`}
+            x1={label.edge}
+            y1={scaleBottom}
+            x2={label.x}
+            y2={scaleBottom}
+            stroke="#e8edf4"
+            strokeWidth={2}
+            strokeLinecap="round"
+          />
+        ))}
+        <Path d={arcD(-9, 9, r - 24, cx, cy)} stroke="#54efb1" strokeWidth={3} fill="none" />
+      </Svg>
+
+      {labels.map(label => (
+        <Text
+          key={label.c}
+          pointerEvents="none"
+          style={[
+            styles.tickLabel,
+            {
+              left: label.x - 18,
+              top: label.y - 9,
+              color: label.c === 0 ? '#3DDC6A' : '#9aa3b2',
+              fontSize: label.c === 0 ? 16 : 12,
+            },
+          ]}
+        >
+          {label.c > 0 ? `+${label.c}` : `${label.c}`}
+        </Text>
+      ))}
+      {endLabels.map(label => (
+        <Text
+          key={label.c}
+          pointerEvents="none"
+          style={[
+            styles.endLabel,
+            { left: label.x - 20, textAlign: 'center' },
+            { top: scaleBottom + 4 },
+          ]}
+        >
+          {label.c > 0 ? `+${label.c}` : `${label.c}`}
+        </Text>
       ))}
 
-      {labels.map(([a, txt, col]) => (
-        <ArcLabel key={txt} angle={a} text={txt} color={col} W={W} H={H} R={R} />
-      ))}
+    </>
+  );
+});
 
-      {/* FLAT / SHARP text */}
-      <Text style={[styles.sideLabel, { left: 8 }]}>♭ FLAT</Text>
-      <Text style={[styles.sideLabel, { right: 8 }]}>SHARP ♯</Text>
+export default React.memo(function TunerNeedle({ cents }: Props) {
+  const { width } = useWindowDimensions();
+  const W = Math.min(width - 48, 380);
+  const H = Math.round(W * 0.56);
+  const cx = W / 2, cy = H - 24;
+  const r = Math.min(cx - 16, cy - 14);
+  const input = useSharedValue<number | null>(null);
+  const position = useSharedValue(0);
+  const visibility = useSharedValue(0);
+  React.useEffect(() => {
+    input.value = cents != null && Number.isFinite(cents) ? cents : null;
+  }, [cents, input]);
 
-      {/* Needle */}
-      <Animated.View
-        style={[
-          styles.needle,
-          {
-            bottom: 0,
-            left: W / 2 - 1.5,
-            height: R - 28,
-            transform: [
-              { translateY: (R - 28) / 2 },   // shift so rotation axis = bottom of needle
-              { rotate },
-              { translateY: -(R - 28) / 2 },
-            ],
-          },
-        ]}
-      >
-        <View style={[styles.needleBar, { backgroundColor: color }]} />
-        <View style={[styles.needleTip, { backgroundColor: color }]} />
+  const frame = useFrameCallback(React.useCallback(({ timeSincePreviousFrame }: FrameInfo) => {
+    'worklet';
+    const target = input.value;
+    const dt = Math.min(32, timeSincePreviousFrame ?? 16);
+    if (target == null) {
+      if (visibility.value > 0) visibility.value = Math.max(0, visibility.value - dt / 160);
+      return;
+    }
+    // Fade back in at the measured pitch after silence. Never sweep across
+    // the whole scale when the nearest note flips from +50 to -50 cents.
+    if (visibility.value === 0) position.value = target;
+    if (Math.abs(position.value - target) > 60) {
+      visibility.value = Math.max(0, visibility.value - dt / 80);
+      return;
+    }
+    if (visibility.value < 1) visibility.value = Math.min(1, visibility.value + dt / 95);
+    position.value = stepNeedle(position.value, target, dt);
+  }, [input, position, visibility]), false);
+
+  const active = cents != null;
+  React.useEffect(() => {
+    if (active) {
+      frame.setActive(true);
+      return;
+    }
+    const timer = setTimeout(() => {
+      frame.setActive(false);
+      visibility.value = 0;
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [active, frame, visibility]);
+
+  const pointer = useAnimatedStyle(() => ({
+    transform: [{ rotate: (position.value * SWEEP / 50) + 'deg' }],
+    opacity: visibility.value,
+  }));
+  const tint = useDerivedValue(() => interpolateColor(
+    Math.abs(position.value), [4, 8, 14, 20], ['#00e676', '#ffeb3b', '#ffeb3b', '#ff5252'],
+  ));
+  const blade = useAnimatedStyle(() => ({ borderBottomColor: tint.value }));
+  const tip = useAnimatedStyle(() => ({ backgroundColor: tint.value }));
+  const length = r - 4;
+  return (
+    <View style={[styles.wrap, { width: W, height: H }]}>
+      <Dial W={W} H={H} />
+      <Animated.View pointerEvents="none" style={[
+        { position: 'absolute', top: cy - length - 8, left: cx - 8, width: 16, height: 2 * (length + 8) },
+        pointer,
+      ]}>
+        <Animated.View style={[styles.blade, { borderBottomWidth: length }, blade]} />
+        <Animated.View style={[styles.halo, tip]} />
+        <Animated.View style={[styles.tip, tip]} />
       </Animated.View>
-
-      {/* Pivot */}
-      <View style={[styles.pivot, { backgroundColor: color }]} />
+      <View pointerEvents="none" style={[styles.hub, { left: cx - 11, top: cy - 11 }]}>
+        <Animated.View style={[styles.pivot, tip, pointer]} />
+      </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
-  container: { position: 'relative', alignSelf: 'center', overflow: 'hidden' },
-  sideLabel: { position: 'absolute', top: 8, color: '#383848', fontSize: 10, fontWeight: '700', letterSpacing: 0.5 },
-  needle: { position: 'absolute', width: 3, alignItems: 'center' },
-  needleBar: { width: 2, flex: 1, borderRadius: 1, opacity: 0.9 },
-  needleTip: { width: 4, height: 12, borderRadius: 2, position: 'absolute', top: 0, marginLeft: -1 },
-  pivot: { position: 'absolute', bottom: -7, alignSelf: 'center', width: 16, height: 16, borderRadius: 8 },
+  wrap: { alignSelf: 'center' },
+  blade: {
+    position: 'absolute', top: 8, left: 4, width: 0, height: 0,
+    borderLeftWidth: 4, borderRightWidth: 4, borderLeftColor: 'transparent', borderRightColor: 'transparent',
+  },
+  halo: { position: 'absolute', width: 16, height: 16, borderRadius: 8, opacity: 0.26 },
+  tip: {
+    position: 'absolute', left: 3, top: 3, width: 10, height: 10,
+    borderWidth: 1.5, borderColor: '#fff', borderRadius: 5,
+  },
+  hub: {
+    position: 'absolute', width: 22, height: 22, borderRadius: 11,
+    backgroundColor: '#111925', borderWidth: 2, borderColor: '#57667f',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  pivot: { width: 9, height: 9, borderRadius: 5 },
+  tickLabel: {
+    position: 'absolute',
+    width: 36,
+    textAlign: 'center',
+    fontWeight: '800',
+  },
+  endLabel: {
+    position: 'absolute',
+    width: 40,
+    color: '#9aa3b2',
+    fontSize: 12,
+    fontWeight: '800',
+  },
 });

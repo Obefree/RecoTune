@@ -1,185 +1,12 @@
-/**
- * Smoke checks for melody contour transcription (frame → note) gating.
- * Mirrors src/utils/melodyTranscription.ts + src/utils/pitchFrame.ts.
- * Guards the fix for "frequencies reach the detector but notes are not recognized":
- *   - frame range matches the engine (70–1200 Hz), nothing dropped at the gate;
- *   - repeated same-pitch notes split on an energy re-attack (C-C-C);
- *   - a held note stays a single note;
- *   - genuine short notes survive, 1-frame glitches do not.
- * Run: node tools/verify-melody-transcription.mjs
- */
-
-const RING = { freqMin: 70, freqMax: 1200 };
-const T = {
-  minRms: 0.005,
-  maxYin: 0.28,
-  pitchJumpSemitones: 0.72,
-  transitionConfirmFrames: 2,
-  immediateLeapSemitones: 1.5,
-  minSegmentMs: 70,
-  silenceGapMs: 220,
-  voicedBridgeGapMs: 130,
-  mergeSameMidiGapMs: 80,
-  mergeSameMidiMaxCents: 55,
-  shortFragmentMs: 90,
-  shortFragmentFrames: 1,
-  shortFragmentMaxSemitones: 1.05,
-  onsetPeakDecay: 0.9,
-  onsetReleaseRatio: 0.62,
-  onsetAttackRatio: 0.9,
-  onsetMinRepeatMs: 90,
-};
-
-function assert(cond, msg) {
-  if (!cond) throw new Error(msg);
+import assert from 'node:assert/strict';
+import { source } from './test-source.mjs';
+const { transcribeFromPitchFrames, isVoicedFrame: isVoiced } = source('../src/utils/melodyTranscription.ts');
+const { freqToMidi } = source('../src/utils/noteUtils.ts');
+const { createPitchFrame } = source('../src/utils/pitchFrame.ts');
+function frame(t, frequency, signal, yinConfidence = 0.05) {
+  return createPitchFrame({ t, frequency, signal, yinConfidence });
 }
-
-function median(nums) {
-  if (nums.length === 0) return 0;
-  const s = [...nums].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-function freqToMidi(freq) {
-  return 12 * Math.log2(freq / 440) + 69;
-}
-
-/** {t, freq, rms, yin} → PitchFrame-like */
-function frame(t, freq, rms, yin = 0.05) {
-  const f = freq && freq >= 55 ? freq : null;
-  return { t, freq: f, midi: f != null ? freqToMidi(f) : null, rms, yinConfidence: yin };
-}
-
-function isVoiced(f) {
-  if (f.freq == null || f.midi == null) return false;
-  if (f.freq < RING.freqMin || f.freq > RING.freqMax) return false;
-  if (f.rms < T.minRms) return false;
-  if (f.yinConfidence != null && f.yinConfidence > T.maxYin) return false;
-  return true;
-}
-
-function segMed(frames) {
-  return median(frames.map(f => f.midi));
-}
-
-function smooth(voiced) {
-  if (voiced.length < 3) return voiced;
-  return voiced.map((f, i) => {
-    const win = voiced.slice(Math.max(0, i - 1), Math.min(voiced.length, i + 2)).map(x => x.midi);
-    const med = median(win);
-    if (Math.abs(f.midi - med) >= T.pitchJumpSemitones) return f;
-    return { ...f, midi: med };
-  });
-}
-
-function confirmedPitchMove(voiced, index, curMed) {
-  const leap = Math.abs(voiced[index].midi - curMed);
-  if (leap >= T.immediateLeapSemitones) return true;
-  const frames = [];
-  for (let i = index; i < voiced.length && frames.length < T.transitionConfirmFrames; i++) {
-    if (i > index && voiced[i].t - voiced[i - 1].t >= T.silenceGapMs) break;
-    frames.push(voiced[i]);
-  }
-  if (frames.length < T.transitionConfirmFrames) return false;
-  return Math.abs(segMed(frames) - curMed) >= T.pitchJumpSemitones;
-}
-
-function split(voiced) {
-  if (voiced.length === 0) return [];
-  const out = [];
-  let cur = [voiced[0]];
-  let onset = false;
-  let peak = voiced[0].rms;
-  let released = false;
-  for (let i = 1; i < voiced.length; i++) {
-    const prev = voiced[i - 1];
-    const f = voiced[i];
-    const gap = f.t - prev.t;
-    const med = segMed(cur);
-    const jump = Math.abs(f.midi - med);
-    peak = Math.max(f.rms, peak * T.onsetPeakDecay);
-    if (f.rms < peak * T.onsetReleaseRatio) released = true;
-    if (gap >= T.silenceGapMs) {
-      out.push({ frames: cur, onsetStart: onset });
-      cur = [f]; onset = false; peak = f.rms; released = false; continue;
-    }
-    if (jump >= T.pitchJumpSemitones && confirmedPitchMove(voiced, i, med)) {
-      out.push({ frames: cur, onsetStart: onset });
-      cur = [f]; onset = false; peak = f.rms; released = false; continue;
-    }
-    const segDur = f.t - cur[0].t;
-    const reAttack = released && jump < T.pitchJumpSemitones
-      && f.rms > peak * T.onsetAttackRatio && f.rms > prev.rms && segDur >= T.onsetMinRepeatMs;
-    if (reAttack) {
-      out.push({ frames: cur, onsetStart: onset });
-      cur = [f]; onset = true; peak = f.rms; released = false; continue;
-    }
-    cur.push(f);
-  }
-  if (cur.length) out.push({ frames: cur, onsetStart: onset });
-  return out;
-}
-
-function mergeSameMidi(raw) {
-  if (raw.length <= 1) return raw;
-  const out = [raw[0]];
-  for (let i = 1; i < raw.length; i++) {
-    const prev = out[out.length - 1];
-    const cur = raw[i];
-    const pm = segMed(prev.frames);
-    const cm = segMed(cur.frames);
-    const gap = cur.frames[0].t - prev.frames[prev.frames.length - 1].t;
-    const cents = Math.abs((cm - pm) * 100);
-    if (Math.round(pm) === Math.round(cm) && !cur.onsetStart
-      && gap < T.mergeSameMidiGapMs && cents < T.mergeSameMidiMaxCents) {
-      out[out.length - 1] = { frames: [...prev.frames, ...cur.frames], onsetStart: prev.onsetStart };
-    } else {
-      out.push(cur);
-    }
-  }
-  return out;
-}
-
-function absorbShort(raw) {
-  if (raw.length <= 1) return raw;
-  const out = [];
-  let i = 0;
-  while (i < raw.length) {
-    const cur = raw[i];
-    const cm = segMed(cur.frames);
-    const dur = cur.frames[cur.frames.length - 1].t - cur.frames[0].t;
-    const isShort = dur < T.shortFragmentMs && cur.frames.length <= T.shortFragmentFrames;
-    if (!isShort) { out.push(cur); i++; continue; }
-    const prev = out[out.length - 1];
-    const next = raw[i + 1];
-    const pm = prev ? segMed(prev.frames) : null;
-    const nm = next ? segMed(next.frames) : null;
-    if (cur.onsetStart && pm != null && Math.round(pm) === Math.round(cm)) { out.push(cur); i++; continue; }
-    if (prev && next && pm != null && nm != null && Math.round(pm) === Math.round(nm)
-      && Math.abs(cm - pm) <= T.shortFragmentMaxSemitones) {
-      out[out.length - 1] = { frames: [...prev.frames, ...cur.frames, ...next.frames], onsetStart: prev.onsetStart };
-      i += 2; continue;
-    }
-    const pd = pm == null ? Infinity : Math.abs(cm - pm);
-    const nd = nm == null ? Infinity : Math.abs(cm - nm);
-    const cp = prev != null && pd <= T.shortFragmentMaxSemitones;
-    const cn = next != null && nd <= T.shortFragmentMaxSemitones;
-    if (cp && (!cn || pd <= nd)) { out[out.length - 1] = { frames: [...prev.frames, ...cur.frames], onsetStart: prev.onsetStart }; i++; continue; }
-    if (cn) { out.push({ frames: [...cur.frames, ...next.frames], onsetStart: cur.onsetStart }); i += 2; continue; }
-    out.push(cur); i++;
-  }
-  return out;
-}
-
-function transcribe(frames) {
-  const voiced = smooth(frames.filter(isVoiced));
-  if (voiced.length === 0) return [];
-  const raw = mergeSameMidi(absorbShort(mergeSameMidi(split(voiced))));
-  return raw
-    .filter(r => r.frames.length >= 2)
-    .map(r => Math.round(segMed(r.frames)));
-}
+const transcribe = frames => transcribeFromPitchFrames(frames).segments.map(s => s.midi);
 
 /** Build N frames of a held pitch at constant loudness from t0. */
 function held(t0, freq, n, rms = 0.5, step = 55) {
@@ -261,4 +88,13 @@ assert(
   `passing E4 must survive smoothing, got ${JSON.stringify(passingNotes)}`,
 );
 
+assert.deepEqual(glitchNotes, [60]);
+const shortRest = [...held(0,440,4,0.5,22), ...held(88,null,3,0,22), ...held(154,440,4,0.5,22)];
+assert.deepEqual(transcribeFromPitchFrames(shortRest).segments.map(n => [n.startMs,n.endMs]), [[0,88],[154,242]]);
+assert.deepEqual(transcribe([...held(0,440,4,0.5,22),frame(88,null,0),...held(110,440,4,0.5,22)]),[69]);
+const fast = [60,61,60,64,67,72,84].flatMap((m,i) => held(i*66,440*2**((m-69)/12),3,0.35,22));
+assert.deepEqual(transcribe(fast),[60,61,60,64,67,72,84]);
+assert.deepEqual(transcribeFromPitchFrames(fast).segments.map(n=>n.durationMs),Array(7).fill(66));
+const long = [...held(0,220,2600,0.4,22), ...held(57200,330,4,0.4,22)];
+assert.deepEqual(transcribe(long), [57,64]);
 console.log('verify-melody-transcription: OK');

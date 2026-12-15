@@ -1,3 +1,6 @@
+import { normalizeChordSymbol } from '../utils/chordToken';
+export { normalizeChordSymbol };
+
 /**
  * Resolve song chord symbols to fingerings in chordShapes tables.
  * Tries exact key, enharmonic spellings, slash-chord root, and simplified fallbacks.
@@ -19,23 +22,6 @@ export type ResolvedChordShape = {
   /** Key in the shapes table (may differ from input, e.g. Eb vs D#). */
   resolvedName: string;
 };
-
-export function normalizeChordSymbol(raw: string): string {
-  let s = raw
-    .trim()
-    .replace(/♯/g, '#')
-    .replace(/♭/g, 'b')
-    .replace(/\u2212/g, '-')
-    .replace(/°/g, 'dim')
-    .replace(/ø/gi, 'm7b5')
-    .replace(/m7\/5-/gi, 'm7b5')
-    .replace(/7\/5-/gi, '7b5')
-    .replace(/m7\/5\+/gi, 'm7#5')
-    .replace(/7\/5\+/gi, '7#5')
-    .replace(/\s+/g, '');
-  if (/^H/i.test(s)) s = `B${s.slice(1)}`;
-  return s;
-}
 
 function stripBassNote(symbol: string): string {
   const slash = symbol.indexOf('/');

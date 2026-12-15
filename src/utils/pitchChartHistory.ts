@@ -13,7 +13,7 @@ export type ChartVoicedGate = 'melody' | 'tuner';
 
 /** Tuner chart gate — softer than Melody transcription, aligned with tuner WebView rms. */
 export function isTunerVoicedFrame(frame: PitchFrame): boolean {
-  return frame.freq != null && frame.freq >= 55 && frame.rms >= 0.0025;
+  return frame.freq != null && frame.freq >= 28 && frame.rms >= 0.0025;
 }
 
 const A4_FREQ = 440;
@@ -148,7 +148,7 @@ export function appendVoicedChartPoint(
   const ts = frame.t;
   const voiced =
     voicedGate === 'tuner' ? isTunerVoicedFrame(frame) : isChartVoicedFrame(frame);
-  if (chartFreq < 55 || !voiced) return null;
+  if (chartFreq < (voicedGate === 'tuner' ? 28 : 55) || !voiced) return null;
   if (ts - lastPtMs < PITCH_CHART_MIN_INTERVAL_MS) return null;
 
   const midi = chartMidi ?? freqToMidi(chartFreq);

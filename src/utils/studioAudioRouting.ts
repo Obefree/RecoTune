@@ -169,7 +169,7 @@ export async function probeRecordingInputs(): Promise<AudioRouteSnapshot> {
   let rec: Audio.Recording | null = null;
   try {
     rec = new Audio.Recording();
-    await rec.prepareToRecordAsync(buildRecordingOptions(DEFAULT_QUALITY));
+    await rec.prepareForInputProbe(buildRecordingOptions(DEFAULT_QUALITY));
     const rawInputs = await rec.getAvailableInputs();
     let current: RecordingInputInfo | null = null;
     try {

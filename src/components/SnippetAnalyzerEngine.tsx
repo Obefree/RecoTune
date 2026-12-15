@@ -10,13 +10,13 @@ import {
 } from '../recognition/snippetAnalyzerBridge';
 
 /** Hidden WebView for НАЙТИ snippet BPM/chroma (no fake match without signal). */
-const SnippetAnalyzerEngine = forwardRef<WebView>(function SnippetAnalyzerEngine(_, ref) {
+const SnippetAnalyzerEngine = forwardRef<WebView<object>>(function SnippetAnalyzerEngine(_, ref) {
   const onMessage = useCallback((e: WebViewMessageEvent) => {
     handleSnippetAnalyzerMessage(e.nativeEvent.data);
   }, []);
 
   return (
-    <WebView
+    <WebView<object>
       ref={node => {
         registerSnippetAnalyzerEngine(node);
         if (typeof ref === 'function') ref(node);

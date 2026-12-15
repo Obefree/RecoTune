@@ -1,18 +1,8 @@
 diff --git a/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlModule.java b/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlModule.java
-index f33abc5..c4a8e21 100644
+index f33abc5..14cab16 100644
 --- a/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlModule.java
 +++ b/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlModule.java
-@@ -8,6 +8,7 @@ import android.content.ComponentName;
- import android.content.Intent;
- import android.content.IntentFilter;
- import android.content.Context;
-+import androidx.core.content.ContextCompat;
- import android.content.ServiceConnection;
- import android.content.res.Configuration;
- import android.graphics.Bitmap;
-@@ -201,7 +202,11 @@ public class MusicControlModule extends ReactContextBaseJavaModule implements Co
-         filter.addAction(Intent.ACTION_MEDIA_BUTTON);
-         filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+@@ -203,3 +203,7 @@
          receiver = new MusicControlReceiver(this, context);
 -        context.registerReceiver(receiver, filter);
 +        if (Build.VERSION.SDK_INT >= 33) {
@@ -21,5 +11,35 @@ index f33abc5..c4a8e21 100644
 +            context.registerReceiver(receiver, filter);
 +        }
  
-         Intent myIntent = new Intent(context, MusicControlNotification.NotificationService.class);
- 
+@@ -420,3 +424,3 @@
+             md.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, null);
+-            nb.setLargeIcon(null);
++            nb.setLargeIcon((Bitmap) null);
+         }
+diff --git a/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlNotification.java b/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlNotification.java
+--- a/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlNotification.java
++++ b/node_modules/react-native-music-control/android/src/main/java/com/tanguyantoine/react/MusicControlNotification.java
+@@ -44,3 +44,3 @@
+         smallIcon = r.getIdentifier("music_control_icon", "drawable", packageName);
+-        if (smallIcon == 0) smallIcon = r.getIdentifier("play", "drawable", packageName);
++        if (smallIcon == 0) smallIcon = R.drawable.play;
+     }
+@@ -171,2 +171,17 @@
+         String packageName = context.getPackageName();
+-        int icon = r.getIdentifier(iconName, "drawable", packageName);
++        // Keep notification icons reachable in resource-shrunk release APKs.
++        int icon;
++        switch (iconName) {
++            case "play": icon = R.drawable.play; break;
++            case "pause": icon = R.drawable.pause; break;
++            case "next": icon = R.drawable.next; break;
++            case "previous": icon = R.drawable.previous; break;
++            case "stop": icon = R.drawable.stop; break;
++            case "skip_forward_5": icon = R.drawable.skip_forward_5; break;
++            case "skip_forward_10": icon = R.drawable.skip_forward_10; break;
++            case "skip_forward_30": icon = R.drawable.skip_forward_30; break;
++            case "skip_backward_5": icon = R.drawable.skip_backward_5; break;
++            case "skip_backward_10": icon = R.drawable.skip_backward_10; break;
++            case "skip_backward_30": icon = R.drawable.skip_backward_30; break;
++            default: icon = r.getIdentifier(iconName, "drawable", packageName);
++        }

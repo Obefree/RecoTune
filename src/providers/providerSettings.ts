@@ -37,7 +37,7 @@ const DEFAULTS: ProviderSettings = {
     chordpro_url: true,
     lyrics: true,
     amdm: true,
-    pesni_ru: false,
+    pesni_ru: true,
     ultimate_guitar: true,
     github: true,
   },

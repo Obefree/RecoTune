@@ -4,7 +4,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ActivityIndicator, Platform, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Platform, StyleSheet, Text, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { TabBarVisibilityProvider, useTabBarVisibility } from './src/context/TabBarVisibility';
@@ -100,6 +100,18 @@ function AppInner() {
         <Tab.Navigator
           /* Android Back: previous tab, not always Tuner (overlays handled in screens) */
           backBehavior="history"
+          screenLayout={({ route, children }) => (
+            <Suspense fallback={
+              <View style={styles.bootFallback}>
+                <ActivityIndicator size="large" color={ACTIVE} />
+                <Text style={{ color: '#b3b3c5', marginTop: 12 }}>
+                  {route.name === 'Chords' ? 'Открываем аккорды…' : 'Загружаем…'}
+                </Text>
+              </View>
+            }>
+              {children}
+            </Suspense>
+          )}
           /* Сцена не должна дублировать нижний safe area — его даёт tabBarStyle.paddingBottom */
           safeAreaInsets={tabSafeInsets}
           screenOptions={({ route }) => ({

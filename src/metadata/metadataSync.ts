@@ -13,7 +13,9 @@ export { formatMetadataSyncError, isMetadataSyncRunning } from './metadataSyncLo
 
 import {
 
-  getBundledMetadataChunks,
+  getBundledMetadataChunk,
+
+  getBundledMetadataChunkCount,
 
   METADATA_BUNDLED_TOTAL_HINT,
 
@@ -70,9 +72,11 @@ export async function fetchMetadataBatchFromServer(
 
 function bundledBatchAt(index: number): MetadataBatchPayload | null {
 
-  if (index < 0 || index >= getBundledMetadataChunks().length) return null;
+  const chunk = getBundledMetadataChunk(index);
 
-  const chunk = getBundledMetadataChunks()[index];
+  if (!chunk) return null;
+
+  const total = getBundledMetadataChunkCount();
 
   return {
 
@@ -80,7 +84,7 @@ function bundledBatchAt(index: number): MetadataBatchPayload | null {
 
     cursor: index,
 
-    nextCursor: index + 1 < getBundledMetadataChunks().length ? index + 1 : null,
+    nextCursor: index + 1 < total ? index + 1 : null,
 
     totalHint: chunk.totalHint ?? METADATA_BUNDLED_TOTAL_HINT,
 
@@ -226,7 +230,7 @@ export async function importMetadataBatch(cursor: number): Promise<{
 
     batch.nextCursor ??
 
-    (source === 'bundled' && cursor + 1 < getBundledMetadataChunks().length ? cursor + 1 : null);
+    (source === 'bundled' && cursor + 1 < getBundledMetadataChunkCount() ? cursor + 1 : null);
 
   if (next != null) await setMetadataSyncCursor(next);
 
@@ -300,7 +304,7 @@ async function syncAllMetadataInner(
 
   const useServer = Boolean(settings.metadataSyncBaseUrl?.trim());
 
-  const batchTotal = useServer ? 10 : getBundledMetadataChunks().length;
+  const batchTotal = useServer ? 10 : getBundledMetadataChunkCount();
 
   let tracksImported = 0;
 
@@ -346,7 +350,7 @@ async function syncAllMetadataInner(
 
         tracksImported,
 
-        message: `Загрузка каталога: группа ${batchIndex}/${batchTotal}`,
+        message: `Загрузка каталога: пакет ${batchIndex}/${batchTotal}`,
 
       });
 
@@ -440,8 +444,8 @@ export function startBackgroundIndex(
       const count = await getMetadataTrackCount();
       onProgress?.({
         phase: 'done',
-        batchIndex: getBundledMetadataChunks().length,
-        batchTotal: getBundledMetadataChunks().length,
+        batchIndex: getBundledMetadataChunkCount(),
+        batchTotal: getBundledMetadataChunkCount(),
         tracksImported: count,
         message: `Офлайн-индекс: ${count} треков`,
       });
@@ -457,7 +461,7 @@ export function startBackgroundIndex(
         cursor = 0;
       }
 
-      const batchTotal = getBundledMetadataChunks().length;
+      const batchTotal = getBundledMetadataChunkCount();
       let batchIndex = 0;
       let tracksImported = await getMetadataTrackCount();
 
@@ -481,7 +485,7 @@ export function startBackgroundIndex(
           batchIndex,
           batchTotal,
           tracksImported,
-          message: `Индекс: группа ${batchIndex}/${batchTotal}`,
+          message: `Индекс: пакет ${batchIndex}/${batchTotal}`,
         });
 
         if (nextCursor == null) break;
@@ -502,7 +506,7 @@ export function startBackgroundIndex(
       onProgress?.({
         phase: 'error',
         batchIndex: 0,
-        batchTotal: getBundledMetadataChunks().length,
+        batchTotal: getBundledMetadataChunkCount(),
         tracksImported: await getMetadataTrackCount(),
         message: formatMetadataSyncError(e),
       });

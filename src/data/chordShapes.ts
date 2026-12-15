@@ -24,6 +24,13 @@ export const CHORD_DIAGRAM_OPTIONS: ChordDiagramOption[] = [
 
 /** Standard 6-string guitar — string order E6 … e1 */
 const GUITAR6: Record<string, ChordShape> = {
+  // Root, perfect fifth and octave. The other strings stay muted.
+  'C5': { frets: [-1,3,5,5,-1,-1] }, 'C#5': { frets: [-1,4,6,6,-1,-1] },
+  'D5': { frets: [-1,-1,0,2,3,-1] }, 'D#5': { frets: [-1,6,8,8,-1,-1] },
+  'E5': { frets: [0,2,2,-1,-1,-1] }, 'F5': { frets: [1,3,3,-1,-1,-1] },
+  'F#5': { frets: [2,4,4,-1,-1,-1] }, 'G5': { frets: [3,5,5,-1,-1,-1] },
+  'G#5': { frets: [4,6,6,-1,-1,-1] }, 'A5': { frets: [-1,0,2,2,-1,-1] },
+  'A#5': { frets: [-1,1,3,3,-1,-1] }, 'B5': { frets: [-1,2,4,4,-1,-1] },
   'C':    { frets: [-1,3,2,0,1,0] },    'Cm':   { frets: [-1,3,5,5,4,3], barre:3 },
   'C7':   { frets: [-1,3,2,3,1,0] },    'Cmaj7':{ frets: [-1,3,2,0,0,0] },
   'Cadd9':{ frets: [-1,3,2,0,3,3] },    'Csus2':{ frets: [-1,3,0,0,1,3] },
@@ -122,6 +129,24 @@ const BASS: Record<string, ChordShape> = {
   'F#m': { frets: [2,4,4,-1] }, 'C#m': { frets: [-1,4,6,4] }, 'G#m': { frets: [4,6,4,-1] }, 'D#m': { frets: [-1,6,8,6] },
   'Am7': { frets: [-1,0,2,0] }, 'Em7': { frets: [0,2,0,-1] }, 'Dm7': { frets: [-1,0,1,1] },
 };
+
+// Adjacent strings, root below the fifth. Choose the lowest reachable position.
+for (const [name, shape] of Object.entries(GUITAR6)) {
+  if (!/^[A-G]#?5$/.test(name)) continue;
+  BASS[name] = { frets: shape.frets.slice(0, 4) };
+  const low = shape.frets.findIndex(f => f >= 0);
+  const root = ([4, 9, 2][low] + shape.frets[low]) % 12;
+  // Re-entrant G string on ukulele is muted.
+  const ukeC = root;
+  const ukeE = (root + 8) % 12;
+  UKULELE[name] = { frets: ukeC + 3 <= ukeE + 2
+    ? [-1, ukeC, ukeC + 3, -1]
+    : [-1, -1, ukeE, ukeE + 2] };
+  const positions = [7, 2, 9].map(pc => (root - pc + 12) % 12);
+  const fret = Math.min(...positions);
+  const start = positions.indexOf(fret);
+  MANDOLIN[name] = { frets: [-1, -1, -1, -1].map((_, i) => i === start || i === start + 1 ? fret : -1) };
+}
 
 const TABLES: Record<string, Record<string, ChordShape>> = {
   guitar6: GUITAR6,

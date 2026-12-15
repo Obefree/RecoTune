@@ -92,7 +92,7 @@ export function isMetadataCatalogId(id: string): boolean {
 
 /** Hit from live AmDm/UG search (no tab until on-demand fetch). */
 export function isRemoteTabSearchId(id: string): boolean {
-  return id.startsWith('remote_amdm_') || id.startsWith('remote_ug_');
+  return id.startsWith('remote_pesni_') || id.startsWith('remote_amdm_') || id.startsWith('remote_ug_');
 }
 
 export function songContentBadge(song: SongEntry): SongContentBadge {

@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+- [Расширен поиск песен, исправлены загрузка подборов и распознавание C5, D5 и других квинт](./features/2026-12-15-chord-search.md)
+
+- [Клавиатура Android использует SoundPool и открывается с одной октавой](./features/2026-12-15-android-keys.md)
+
+- [Встроены стереозаписи рояля с независимым звучанием клавиш и педалью](./features/2026-12-14-piano-samples.md)
+
+- [Исправлен вылет при воспроизведении записей на Android, сглажена стрелка тюнера](./features/2026-12-14-playback-needle.md)
+
+- [Исправлена сборка Android на Windows и проверка APK перед обновлением копии на рабочем столе](./features/2026-12-14-android-release.md)
+- [Аккорды без наложения экранов, запуск записи и воспроизведение дорожек со сдвигом](./features/2026-12-14-chords-recording.md)
+
+- [Тюнер, распознавание мелодий и аккордов, перенос записей в студию и сведение](./features/2026-12-13-audio-flow.md)
+
+- **Пианино и тюнер:** готовый банк ударов вместо синуса на нажатии; визуал шкалы и графика возвращён. Голос не дёргает стрелку. См. [docs/features/2026-12-01-piano-tuner.md](./features/2026-12-01-piano-tuner.md).
+
+- **Тюнер:** микрофон слушает сразу при открытии вкладки. См. [docs/features/2026-12-01-piano-tuner.md](./features/2026-12-01-piano-tuner.md).
+
+- **Практика:** ряд аккордов больше не уезжает под чёрный блок после «назад». См. [docs/features/2026-12-01-practice-chord-row.md](./features/2026-12-01-practice-chord-row.md).
+
+- **Expo SDK 58:** проект совпадает с Expo Go на телефоне, QR снова собирает приложение. См. [docs/features/2026-12-01-expo-sdk-58.md](./features/2026-12-01-expo-sdk-58.md).
+
+- **База аккордов:** первая синхронизация с процентами, поиск по готовому индексу, шапка ниже выреза. См. [docs/features/2026-12-01-chords-db-load.md](./features/2026-12-01-chords-db-load.md).
+
+- **Пианино и тюнер:** тембр как на сайте, меньше задержка стрелки, шкала заметнее. См. [docs/features/2026-12-01-piano-tuner.md](./features/2026-12-01-piano-tuner.md).
+
+- **APK 1 Dec:** рабочий стол `RecoTune-latest-release.apk`, сборка тем же `RecoTune-Release.bat`. См. [docs/features/2026-12-01-chords-db-load.md](./features/2026-12-01-chords-db-load.md).
+
 - **APK 29 Sep:** release arm64 с фиксом студии (URI + BT-мик) и каталогом **3609** (без фейкового 536, A-ha 8). `dist\RecoTune-release-arm64_2026-09-29_124052.apk` (~47 MB). См. [docs/features/2026-09-29-apk.md](./features/2026-09-29-apk.md).
 
 - **Studio (Bluetooth-запись):** REC через BT-мик писал пустой файл — SCO не успевал, минус по A2DP сбивал гарнитуру. Ждём SCO после прогрева; пустой файл не кладём в сессию. См. [docs/features/2026-09-28-studio-bt-record.md](./features/2026-09-28-studio-bt-record.md).

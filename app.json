@@ -2,7 +2,7 @@
   "expo": {
     "name": "RecoTune",
     "slug": "RecoTune",
-    "version": "1.0.0",
+    "version": "1.0.9",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -52,7 +52,8 @@
       ],
       "edgeToEdgeEnabled": false,
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.RecoTune"
+      "package": "com.anonymous.RecoTune",
+      "versionCode": 9
     },
     "web": {
       "favicon": "./assets/favicon.png"

@@ -1,3 +1,4 @@
+import { normalizeChordSymbol } from './chordToken';
 import { NOTE_NAMES } from './noteUtils';
 
 import type { KeyEstimate } from './melodyAnalysis';
@@ -572,19 +573,12 @@ export function chordSymbols(chords: SuggestedChord[]): string[] {
 
 
 
-/** Validate symbols against basic catalog naming (major/minor/dim only). */
-
-export function normalizeChordSymbol(symbol: string): string {
-
-  return symbol.replace(/♯/g, '#').replace(/♭/g, 'b');
-
-}
-
-
+export { normalizeChordSymbol };
 
 /** Suffix → semitone intervals (matches basicChordCatalog / ChordsScreen). */
 
-const CHORD_INTERVALS: Record<string, number[]> = {
+export const CHORD_INTERVALS: Record<string, number[]> = {
+  '5': [0, 7],
 
   '': [0, 4, 7],
 
@@ -608,69 +602,44 @@ const CHORD_INTERVALS: Record<string, number[]> = {
 
 
 
-function parseChordRoot(symbol: string): { rootIdx: number; suffix: string } | null {
+const FLATS: Record<string, number> = { Db: 1, Eb: 3, Gb: 6, Ab: 8, Bb: 10, H: 11 };
 
-  const s = normalizeChordSymbol(symbol.trim());
-
-  if (!s) return null;
-
-  for (let len = 2; len >= 1; len--) {
-
-    const candidate = s.slice(0, len);
-
-    const idx = NOTE_NAMES.indexOf(candidate);
-
-    if (idx >= 0) {
-
-      const suffix = s.slice(len);
-
-      return { rootIdx: idx, suffix };
-
-    }
-
-  }
-
-  const flatMap: Record<string, number> = {
-
-    Db: 1,
-
-    Eb: 3,
-
-    Gb: 6,
-
-    Ab: 8,
-
-    Bb: 10,
-
-  };
-
-  for (let len = 2; len >= 1; len--) {
-
-    const candidate = s.slice(0, len);
-
-    if (flatMap[candidate] != null) {
-
-      return { rootIdx: flatMap[candidate], suffix: s.slice(len) };
-
-    }
-
-  }
-
-  return null;
-
+export function parseChordRoot(symbol: string): { rootIdx: number; suffix: string } | null {
+  const match = /^([A-H][#b]?)(.*)$/.exec(normalizeChordSymbol(symbol));
+  if (!match) return null;
+  const rootIdx = FLATS[match[1]] ?? NOTE_NAMES.indexOf(match[1]);
+  return rootIdx < 0 ? null : { rootIdx, suffix: match[2] };
 }
 
+export function matchesPracticeChord(heard: string, written: string): boolean {
+  const a = parseChordRoot(heard);
+  const b = parseChordRoot(written.split('/')[0]);
+  if (!a || !b || a.rootIdx !== b.rootIdx) return false;
+  const family = (suffix: string) => {
+    if (/^(m|min)(6|7|9|11|13)?$/.test(suffix)) return 'minor';
+    if (/^(maj)?(6|7|9|11|13)?$/.test(suffix)) return 'major';
+    return suffix;
+  };
+  return family(a.suffix) === family(b.suffix);
+}
 
+// Additional notation used in song sheets, outside the live detector's vocabulary.
+const EXTRA_INTERVALS: Record<string, number[]> = {
+  maj: [0, 4, 7], min: [0, 3, 7], '6': [0, 4, 7, 9], m6: [0, 3, 7, 9],
+  sus: [0, 5, 7], add9: [0, 4, 7, 14], '9': [0, 4, 7, 10, 14], m9: [0, 3, 7, 10, 14],
+  dim7: [0, 3, 6, 9], m7b5: [0, 3, 6, 10], 'm7-5': [0, 3, 6, 10],
+};
 
 /** Block chord MIDI (root+3rd+5th[+7th]) in comfortable octave for pad. */
 
 export function chordSymbolToMidiNotes(symbol: string, baseMidi = 48): number[] {
 
-  const parsed = parseChordRoot(symbol);
+  const parsed = parseChordRoot(symbol.replace(/m7\/5[-−]/, 'm7b5').split('/')[0]);
 
   if (!parsed) return [];
 
-  const intervals = CHORD_INTERVALS[parsed.suffix] ?? CHORD_INTERVALS[''];
+  const intervals = CHORD_INTERVALS[parsed.suffix] ?? EXTRA_INTERVALS[parsed.suffix];
+  if (!intervals) return [];
 
   const rootMidi = baseMidi + (((parsed.rootIdx - (baseMidi % 12)) + 12) % 12);
 

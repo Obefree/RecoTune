@@ -257,8 +257,8 @@ export default function AILabScreen() {
   const [stemItems, setStemItems]         = useState<StemItem[]>([]);
   const [stemHtml, setStemHtml]           = useState<string | null>(null);
 
-  const chordsWvRef = useRef<WebView>(null);
-  const stemsWvRef  = useRef<WebView>(null);
+  const chordsWvRef = useRef<WebView<object>>(null);
+  const stemsWvRef  = useRef<WebView<object>>(null);
   const stemItemsRef = useRef<StemItem[]>([]);
 
   const [appModalVisible, setAppModalVisible] = useState(false);
@@ -997,11 +997,11 @@ export default function AILabScreen() {
 
       {/* Hidden WebViews */}
       {chordsHtml && (
-        <WebView ref={chordsWvRef} source={{ html: chordsHtml }} style={styles.hiddenWV}
+        <WebView<object> ref={chordsWvRef} source={{ html: chordsHtml }} style={styles.hiddenWV}
           onMessage={handleChordsMsg} javaScriptEnabled originWhitelist={['*']} />
       )}
       {stemHtml && (
-        <WebView ref={stemsWvRef} source={{ html: stemHtml }} style={styles.hiddenWV}
+        <WebView<object> ref={stemsWvRef} source={{ html: stemHtml }} style={styles.hiddenWV}
           onMessage={handleStemsMsg} javaScriptEnabled originWhitelist={['*']} />
       )}
     </View>

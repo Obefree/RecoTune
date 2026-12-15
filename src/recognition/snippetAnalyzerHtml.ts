@@ -1,3 +1,5 @@
+import { YIN_DETECTOR_JS, MELODY_PROFILE } from '../utils/yinDetector';
+
 /** Hidden WebView: decode recording → BPM + 12-bin chroma + key hint (≤15 s). */
 export const SNIPPET_ANALYZER_HTML = `<!DOCTYPE html><html><body style="margin:0;background:#000"><script>
 const MAJOR_P=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88];
@@ -19,26 +21,18 @@ function estimateKey(c){
   }
   return bk;
 }
-function pitchMidiFromWindow(samples,sr){
-  const n=samples.length;if(n<512)return 0;
-  let rms=0;for(let i=0;i<n;i++)rms+=samples[i]*samples[i];rms=Math.sqrt(rms/n);
-  if(rms<0.008)return 0;
-  const minLag=Math.round(sr/900),maxLag=Math.round(sr/70);
-  let bestLag=0,best=0;
-  for(let lag=minLag;lag<=maxLag&&lag<n/2;lag++){
-    let sum=0;for(let i=0;i<n-lag;i++)sum+=samples[i]*samples[i+lag];
-    if(sum>best){best=sum;bestLag=lag;}
-  }
-  if(bestLag<=0)return 0;
-  const hz=sr/bestLag;if(hz<70||hz>900)return 0;
-  return Math.round(12*Math.log2(hz/440)+69);
-}
-function extractMelodyMidi(clip,sr){
-  const hop=Math.round(sr*0.28),out=[];let last=0;
-  for(let o=0;o+hop<clip.length;o+=hop){
-    const m=pitchMidiFromWindow(clip.subarray(o,o+hop),sr);
-    if(m>0&&m!==last){out.push(m);last=m;}
-    if(out.length>=24)break;
+const ENGINE=${JSON.stringify(MELODY_PROFILE)};
+${YIN_DETECTOR_JS}
+function extractPitchFrames(clip,sr){
+  const hop=Math.round(sr*ENGINE.frameMs/1000),out=[];
+  for(let o=0;o+ENGINE.fftSize<=clip.length;o+=hop){
+    const window=clip.subarray(o,o+ENGINE.fftSize);
+    let sum=0;
+    for(let i=0;i<window.length;i++)sum+=window[i]*window[i];
+    const rms=Math.sqrt(sum/window.length);
+    const det=rms>ENGINE.rmsGate?detectPitch(window,sr):null;
+    out.push({t:Math.round(o*1000/sr),frequency:det?det.freq:null,
+      signal:Math.min(1,rms*8),yinConfidence:det?det.yin:null});
   }
   return out;
 }
@@ -74,10 +68,10 @@ async function analyze(b64,maxSec){
     }
     const mx=Math.max(...globalChroma);if(mx>0)for(let i=0;i<12;i++)globalChroma[i]/=mx;
     const sum=globalChroma.reduce((s,v)=>s+v,0);
-    const melodyMidi=extractMelodyMidi(clip,sr);
-    if(sum<0.25){post({type:'done',bpm:0,chroma:[],estimatedKey:'',melodyMidi});return;}
+    const pitchFrames=extractPitchFrames(clip,sr);
+    if(sum<0.25){post({type:'done',bpm:0,chroma:[],estimatedKey:'',pitchFrames});return;}
     const estimatedKey=estimateKey(globalChroma);
-    post({type:'done',bpm,chroma:Array.from(globalChroma),estimatedKey,melodyMidi});
+    post({type:'done',bpm,chroma:Array.from(globalChroma),estimatedKey,pitchFrames});
   }catch(e){post({type:'error',msg:String(e)});}
 }
 window.addEventListener('message',e=>{try{const m=JSON.parse(e.data);if(m.cmd==='analyze')analyze(m.b64,m.maxSec||12);}catch{}});

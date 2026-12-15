@@ -26,7 +26,7 @@ export interface MelodyPlayerHandle {
   playTone(frequencyHz: number, durationMs?: number): void;
   startClick(bpm: number): void;
   stopClick(): void;
-  renderMelodyWav(payload: MelodyPlaybackPayload): Promise<{ b64: string; durationMs: number }>;
+  renderMelodyWav(payload: MelodyPlaybackPayload, instrument?: MelodyInstrument): Promise<{ b64: string; durationMs: number }>;
 }
 
 interface Props {
@@ -68,12 +68,12 @@ const HTML = `<!DOCTYPE html>
     return Math.min(MAX_DUR_SEC, Math.max(MIN_DUR_SEC, sec));
   }
 
-  function scheduleTone(start, freq, durSec, instrument, peakMul) {
+  function scheduleTone(start, freq, durSec, instrument, peakMul, ctx, nodes) {
     if (!ctx) return;
     peakMul = peakMul == null ? 1 : peakMul;
 
     var attack = 0.008;
-    var decay = 0.07;
+    var decay = Math.min(0.07, durSec * 0.35);
     var sustainRatio = instrument === 'sine' ? 0.65 : 0.52;
     var release = instrument === 'piano' ? 0.1 : 0.14;
     var legatoRatio = instrument === 'piano' ? 0.92 : 1.0;
@@ -81,8 +81,8 @@ const HTML = `<!DOCTYPE html>
     var voicedDur = durSec * legatoRatio;
     var sustainAt = start + attack + decay;
     var releaseAt = start + voicedDur;
-    var releaseStart = Math.max(sustainAt + 0.01, releaseAt - release);
-    var stopAt = releaseAt + 0.05;
+    var releaseStart = Math.max(sustainAt, releaseAt - Math.min(release, voicedDur * 0.4));
+    var stopAt = releaseAt + 0.005;
 
     function applyAdsr(g) {
       g.gain.setValueAtTime(0.0001, start);
@@ -90,6 +90,7 @@ const HTML = `<!DOCTYPE html>
       g.gain.exponentialRampToValueAtTime(Math.max(peak * sustainRatio, 0.0002), sustainAt);
       g.gain.setValueAtTime(Math.max(peak * sustainRatio, 0.0002), releaseStart);
       g.gain.exponentialRampToValueAtTime(0.0001, releaseAt);
+      g.gain.linearRampToValueAtTime(0, releaseAt + 0.003);
     }
 
     if (instrument === 'sine') {
@@ -119,6 +120,7 @@ const HTML = `<!DOCTYPE html>
       gi.gain.exponentialRampToValueAtTime(Math.max(p * sustainRatio, 0.0002), sustainAt);
       gi.gain.setValueAtTime(Math.max(p * sustainRatio, 0.0002), releaseStart);
       gi.gain.exponentialRampToValueAtTime(0.0001, releaseAt);
+      gi.gain.linearRampToValueAtTime(0, releaseAt + 0.003);
       o.connect(gi);
       gi.connect(ctx.destination);
       o.start(start);
@@ -127,7 +129,7 @@ const HTML = `<!DOCTYPE html>
     }
   }
 
-  function scheduleChordBlock(startSec, durSec, midiNotes) {
+  function scheduleChordBlock(startSec, durSec, midiNotes, ctx, nodes) {
     if (!ctx || !midiNotes || !midiNotes.length) return;
     var dur = Math.max(MIN_DUR_SEC, durSec);
     var chordGain = 0.12;
@@ -145,6 +147,7 @@ const HTML = `<!DOCTYPE html>
       g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), startSec + attack);
       g.gain.setValueAtTime(peak * 0.75, Math.max(startSec + attack, releaseAt - release));
       g.gain.exponentialRampToValueAtTime(0.0001, releaseAt);
+      g.gain.linearRampToValueAtTime(0, releaseAt + 0.003);
       osc.connect(g);
       g.connect(ctx.destination);
       osc.start(startSec);
@@ -340,7 +343,7 @@ const HTML = `<!DOCTYPE html>
         var durMs = n.durationMs || 400;
         var startSec = anchor + startMs / 1000;
         var durSec = clampDurSec(durMs);
-        scheduleTone(startSec, midiToFreq(n.midi), durSec, instrument, 1);
+        scheduleTone(startSec, midiToFreq(n.midi), durSec, instrument, 1, ctx, nodes);
         totalMs = Math.max(totalMs, startMs + durMs);
       }
 
@@ -350,7 +353,7 @@ const HTML = `<!DOCTYPE html>
         var cDurMs = ch.durationMs || 400;
         var cStart = anchor + cStartMs / 1000;
         var cDur = clampDurSec(cDurMs);
-        scheduleChordBlock(cStart, cDur, ch.midiNotes || []);
+        scheduleChordBlock(cStart, cDur, ch.midiNotes || [], ctx, nodes);
         totalMs = Math.max(totalMs, cStartMs + cDurMs);
       }
 
@@ -397,7 +400,7 @@ const HTML = `<!DOCTYPE html>
   function ab64(ab) {
     var u8 = new Uint8Array(ab);
     var s = '';
-    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    for (var i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
     return btoa(s);
   }
 
@@ -413,20 +416,24 @@ const HTML = `<!DOCTYPE html>
       post({ type: 'error', message: 'empty' });
       return;
     }
-    var totalMs = 400;
+    var totalMs = 0;
     for (var j = 0; j < notes.length; j++) {
       totalMs = Math.max(totalMs, (notes[j].startMs || 0) + (notes[j].durationMs || 400));
     }
     var sr = 44100;
-    var len = Math.ceil((totalMs + 300) / 1000 * sr);
+    var len = Math.ceil((totalMs + 5) / 1000 * sr);
     var off = new OfflineAudioContext(1, len, sr);
-    var anchor = 0.05;
+    var anchor = 0;
+    var renderedNodes = [];
     for (var k = 0; k < notes.length; k++) {
       var n = notes[k];
       var startSec = anchor + (n.startMs || 0) / 1000;
       var durSec = clampDurSec(n.durationMs || 400);
-      scheduleTone(startSec, midiToFreq(n.midi), durSec, 'piano', 0.85);
+      scheduleTone(startSec, midiToFreq(n.midi), durSec, payload.instrument || 'piano', 0.85, off, renderedNodes);
     }
+    (payload.chords || []).forEach(function(ch) {
+      scheduleChordBlock(ch.startMs / 1000, clampDurSec(ch.durationMs), ch.midiNotes, off, renderedNodes);
+    });
     off.startRendering().then(function(buf) {
       var wav = encodeWAV(buf.getChannelData(0), sr, 16);
       post({ type: 'rendered', b64: ab64(wav), durationMs: totalMs });
@@ -444,7 +451,7 @@ const HTML = `<!DOCTYPE html>
 const RENDER_TIMEOUT_MS = 60_000;
 
 const MelodyPlayerEngine = forwardRef<MelodyPlayerHandle, Props>(({ onMessage }, ref) => {
-  const webRef = useRef<WebView>(null);
+  const webRef = useRef<WebView<object>>(null);
   const renderPendingRef = useRef<{
     resolve: (v: { b64: string; durationMs: number }) => void;
     reject: (e: Error) => void;
@@ -497,7 +504,7 @@ const MelodyPlayerEngine = forwardRef<MelodyPlayerHandle, Props>(({ onMessage },
     );
   }, []);
 
-  const renderMelodyWav = useCallback((payload: MelodyPlaybackPayload) => {
+  const renderMelodyWav = useCallback((payload: MelodyPlaybackPayload, instrument: MelodyInstrument = 'piano') => {
     if (!payload.notes.length) {
       return Promise.reject(new Error('Нет нот для экспорта в Studio'));
     }
@@ -521,7 +528,7 @@ const MelodyPlayerEngine = forwardRef<MelodyPlayerHandle, Props>(({ onMessage },
         },
         timer,
       };
-      const json = JSON.stringify(payload);
+      const json = JSON.stringify({ ...payload, instrument });
       webRef.current?.injectJavaScript(
         `window.renderMelodyWav && window.renderMelodyWav(${JSON.stringify(json)}); true;`,
       );
@@ -559,7 +566,7 @@ const MelodyPlayerEngine = forwardRef<MelodyPlayerHandle, Props>(({ onMessage },
   };
 
   return (
-    <WebView
+    <WebView<object>
       ref={webRef}
       source={{ html: HTML, baseUrl: 'https://localhost' }}
       style={styles.hidden}

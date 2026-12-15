@@ -8,34 +8,10 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
-const ENGINE_MIN = 40;
-
-function notesFromSegments(segments, noteGapMs = 12) {
-  if (segments.length === 0) return [];
-  const t0 = segments[0].startMs;
-  const out = [];
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    const next = segments[i + 1];
-    const hardEnd = next ? Math.min(seg.endMs, next.startMs) : seg.endMs;
-    const sungDur = hardEnd - seg.startMs - (next ? noteGapMs : 0);
-    let dur = Math.max(ENGINE_MIN, sungDur);
-    if (next) {
-      const maxDur = Math.max(ENGINE_MIN, next.startMs - seg.startMs - noteGapMs);
-      dur = Math.min(dur, maxDur);
-    }
-    out.push({ midi: seg.midi, startMs: Math.max(0, seg.startMs - t0), durationMs: dur });
-  }
-  return out;
-}
-
-function foldIoIToBpm(rawBpm) {
-  if (!Number.isFinite(rawBpm) || rawBpm <= 0) return rawBpm;
-  let bpm = rawBpm;
-  while (bpm > 184) bpm /= 2;
-  while (bpm < 52) bpm *= 2;
-  return Math.round(bpm);
-}
+import { source } from './test-source.mjs';
+const { buildMelodyPlaybackNotesFromSegments } = source('../src/utils/melodyPlayback.ts');
+const { foldIoIToBpm } = source('../src/utils/melodyAnalysis.ts');
+const notesFromSegments = segments => buildMelodyPlaybackNotesFromSegments(segments).notes;
 
 const eighths = [
   { startMs: 0, endMs: 90, midi: 60 },
@@ -57,4 +33,7 @@ assert(foldIoIToBpm(240) === 120, '8th-note IOI 250ms → 120 BPM not 240');
 assert(foldIoIToBpm(120) === 120, 'quarter IOI 500ms stays 120');
 assert(foldIoIToBpm(480) === 120, '16th IOI folds to beat BPM');
 
+const fast = [0,50,100].map(startMs=>({midi:60,startMs,endMs:startMs+45}));
+const snapped = buildMelodyPlaybackNotesFromSegments(fast, {quantizeRhythm:true,bpmApprox:120});
+assert(snapped.notes.every((n,i)=>n.startMs===fast[i].startMs), 'no grid collisions');
 console.log('verify-melody-playback: OK');

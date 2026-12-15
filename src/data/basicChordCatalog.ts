@@ -18,7 +18,7 @@ const ROOT_TO_SEMITONE: Record<string, number> = {
 };
 
 const SUFFIX_ORDER = [
-  '', 'm', '7', 'maj7', 'm7', 'sus2', 'sus4', 'dim', 'aug', 'add9',
+  '', 'm', '5', '7', 'maj7', 'm7', 'sus2', 'sus4', 'dim', 'aug', 'add9',
   '6', '9', '11', '13', 'm7b5',
 ];
 
@@ -66,6 +66,7 @@ function qualityLabel(symbol: string): string {
   if (!r) return 'маж.';
   const map: Record<string, string> = {
     m: 'мин.',
+    '5': 'квинта',
     '7': '7',
     maj7: 'maj7',
     m7: 'm7',
@@ -92,6 +93,7 @@ export function getBasicChordCatalog(diagramId: string): BasicCatalogSection[] {
 
     pushUnique(entries, firstAvailable(diagramId, [sr, fr]), 'маж.');
     pushUnique(entries, firstAvailable(diagramId, [`${sr}m`, `${fr}m`]), 'мин.');
+    pushUnique(entries, firstAvailable(diagramId, [`${sr}5`, `${fr}5`]), 'квинта');
     pushUnique(entries, firstAvailable(diagramId, [`${sr}7`, `${fr}7`]), '7');
     pushUnique(entries, firstAvailable(diagramId, [`${sr}maj7`, `${fr}maj7`]), 'maj7');
     pushUnique(entries, firstAvailable(diagramId, [`${sr}m7`, `${fr}m7`]), 'm7');

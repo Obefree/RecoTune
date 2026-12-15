@@ -1,3 +1,4 @@
+import { captureInProgress } from '../utils/playbackAudioMode';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Animated,
@@ -32,7 +33,6 @@ import {
 import {
   isTranscriptionConfidenceOk,
   segmentsFromBasicPitchNotes,
-  segmentsFromMelodyMidi,
   segmentsToRegisteredEvents,
   transcribeFromPitchFrames,
   type TranscriptionResult,
@@ -116,7 +116,7 @@ export default function MelodyScreen() {
   const [fileImportHint, setFileImportHint] = useState<string | null>(null);
   const [studioImportBusy, setStudioImportBusy] = useState(false);
 
-  const webViewRef = useRef<WebView>(null);
+  const webViewRef = useRef<WebView<object>>(null);
   const playerRef = useRef<MelodyPlayerHandle>(null);
   const [clickOn, setClickOn] = useState(false);
   const [clickBpm, setClickBpm] = useState(METRONOME_BPM_DEFAULT);
@@ -311,6 +311,7 @@ export default function MelodyScreen() {
       return;
     }
     const events = segmentsToRegisteredEvents(result.segments);
+    setSelectedMelodyId(null); setAppliedChords(null); setSuggestedChords([]);
     setHumContour(result);
     setFileImport(null);
     setShowStaff(true);
@@ -331,6 +332,10 @@ export default function MelodyScreen() {
   }, [loadSnapshot]);
 
   const start = useCallback(async () => {
+    if (captureInProgress()) {
+      setError('Микрофон занят записью. Сначала остановите её.');
+      return;
+    }
     const { status } = await Audio.requestPermissionsAsync();
     if (status !== 'granted') {
       setError(t('micDenied'));
@@ -341,6 +346,7 @@ export default function MelodyScreen() {
     setHumContour(null);
     setFileImportHint(null);
     smoothedFreqRef.current = null;
+    setSelectedMelodyId(null); setAppliedChords(null); setSuggestedChords([]);
     beginChartRecording();
     setIsActive(true);
   }, [t, beginChartRecording]);
@@ -413,6 +419,7 @@ export default function MelodyScreen() {
       }
 
       const events = segmentsToRegisteredEvents(result.segments);
+      setSelectedMelodyId(null); setAppliedChords(null); setSuggestedChords([]);
       setFileImport(result);
       setHumContour(null);
       setShowStaff(true);
@@ -451,7 +458,8 @@ export default function MelodyScreen() {
     try {
       stop();
       const analysis = await analyzeRecordingUri(uri, 12);
-      const result = segmentsFromMelodyMidi(analysis.melodyMidi);
+      const result = analysis.transcription;
+      if (!result) throw new Error('Не удалось прочитать аудиофайл для анализа');
       const keyPart = analysis.estimatedKey ? ` · ${analysis.estimatedKey}` : '';
       const bpmPart = analysis.bpm > 0 ? ` · ~${analysis.bpm} BPM` : '';
       applyHumTranscription(result, `${label}: ${result.segments.length} нот${keyPart}${bpmPart}`);
@@ -583,7 +591,7 @@ export default function MelodyScreen() {
   ]);
 
   const openMelodyInStudio = useCallback(async () => {
-    if (!fileImport?.segments.length || studioImportBusy) return;
+    if (!playbackPayload.notes.length || isActive || studioImportBusy) return;
     if (!playerRef.current) {
       setError('Движок воспроизведения не готов');
       return;
@@ -592,22 +600,24 @@ export default function MelodyScreen() {
     setError(null);
     try {
       await FileSystem.makeDirectoryAsync(STUDIO_AUDIO_DIR, { intermediates: true });
-      const { b64 } = await playerRef.current.renderMelodyWav(playbackPayload);
+      stopMelodyPlayback();
+      const { b64 } = await playerRef.current.renderMelodyWav(playbackPayload, instrument);
       const uri = `${STUDIO_AUDIO_DIR}melody_bp_${Date.now()}.wav`;
       await FileSystem.writeAsStringAsync(uri, b64, {
         encoding: FileSystem.EncodingType.Base64,
       });
-      await importStemsToStudio(
-        [{ uri, label: 'Melody (basic-pitch)', color: '#7c4dff' }],
-        'Melody',
-      );
+      try {
+        await importStemsToStudio([{ uri, label: 'Мелодия' }], 'Мелодия', 'new');
+      } finally {
+        await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+      }
       navigation.navigate('Studio');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setStudioImportBusy(false);
     }
-  }, [fileImport, studioImportBusy, playbackPayload, navigation]);
+  }, [isActive, studioImportBusy, playbackPayload, navigation, instrument, stopMelodyPlayback]);
 
   const playbackTotalMs = useMemo(
     () => getMelodyPlaybackTotalMs(playbackPayload.notes, playbackPayload.chords),
@@ -691,24 +701,29 @@ export default function MelodyScreen() {
     const name = `${t('melodyDefaultName')} ${new Date().toLocaleString()}`;
     const q = fitToKey && keyEst ? quantizeNotesToKey(quantizeInputs, keyEst) : undefined;
     const chords = activeChords ?? undefined;
-    const saved = await saveMelodyFile({
-      name,
-      notes: activeEvents.map(e => ({
-        name: e.name,
-        octave: e.octave,
-        midi: e.midi,
-        freq: e.freq,
-        ts: e.ts,
-        confidence: e.confidence,
-      })),
-      key: keyEst?.label,
-      bpm: rhythm?.bpmApprox ?? undefined,
-      chords,
-      quantizedNotes: q,
-    });
-    setSelectedMelodyId(saved.id);
-    await refreshSaved();
-  }, [activeEvents, t, refreshSaved, fitToKey, keyEst, quantizeInputs, activeChords]);
+    try {
+      const saved = await saveMelodyFile({
+        name,
+        transcription: useContourRecognition ? transcription : undefined,
+        notes: activeEvents.map(e => ({
+          name: e.name,
+          octave: e.octave,
+          midi: e.midi,
+          freq: e.freq,
+          ts: e.ts,
+          confidence: e.confidence,
+        })),
+        key: keyEst?.label,
+        bpm: rhythm?.bpmApprox ?? undefined,
+        chords,
+        quantizedNotes: q,
+      });
+      setSelectedMelodyId(saved.id);
+      await refreshSaved();
+    } catch (error) {
+      setError('Не удалось сохранить мелодию. ' + String(error));
+    }
+  }, [activeEvents, t, refreshSaved, fitToKey, keyEst, quantizeInputs, activeChords, useContourRecognition, transcription]);
 
   const handleSuggestChords = useCallback(() => {
     if (!keyEst || activeEvents.length === 0) return;
@@ -730,8 +745,11 @@ export default function MelodyScreen() {
 
   const handleLoadMelody = useCallback(async (id: string) => {
     const data = await loadMelodyFile(id);
-    if (!data) return;
+    if (!data) { setError('Не удалось открыть мелодию'); return; }
     stop();
+    setHumContour(data.transcription ?? null);
+    setFileImport(null);
+    setFileImportHint(data.name);
     loadSnapshot({
       notes: data.notes,
       pitchHistory: [],
@@ -943,7 +961,7 @@ export default function MelodyScreen() {
               <Text style={styles.humMicBtnText}>Контур</Text>
             </TouchableOpacity>
           ) : null}
-          {fileImport && fileImport.segments.length > 0 ? (
+          {!isActive && playbackPayload.notes.length > 0 ? (
             <TouchableOpacity
               style={[styles.studioImportBtn, studioImportBusy && styles.btnDisabled]}
               onPress={openMelodyInStudio}
@@ -1139,9 +1157,9 @@ export default function MelodyScreen() {
 
         <View style={styles.actionRow}>
           <TouchableOpacity
-            style={[styles.saveBtn, activeEvents.length === 0 && styles.btnDisabled]}
+            style={[styles.saveBtn, (isActive || activeEvents.length === 0) && styles.btnDisabled]}
             onPress={handleSaveMelody}
-            disabled={activeEvents.length === 0}
+            disabled={isActive || activeEvents.length === 0}
             activeOpacity={0.85}
           >
             <Ionicons name="save-outline" size={18} color="#0a0a0f" />
@@ -1167,9 +1185,6 @@ export default function MelodyScreen() {
           </TouchableOpacity>
           <TouchableOpacity style={styles.soonBtn} disabled>
             <Text style={styles.soonText}>{t('melodySoonExport')}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.soonBtn} disabled>
-            <Text style={styles.soonText}>{t('melodySoonStudio')}</Text>
           </TouchableOpacity>
         </View>
 

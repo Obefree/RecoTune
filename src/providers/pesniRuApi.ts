@@ -69,6 +69,9 @@ function rateLimitMessage(_rate: PesniRuRateLimit, retryAfterSec?: number): stri
 async function pesniFetchJson<T>(path: string, init?: RequestInit): Promise<{ data: T; rate: PesniRuRateLimit }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PESNI_RU_TIMEOUT_MS);
+  const cancel = () => controller.abort();
+  if (init?.signal?.aborted) cancel();
+  init?.signal?.addEventListener('abort', cancel);
   let res: Response;
   try {
     res = await fetch(`${PESNI_RU_API_BASE}${path}`, {
@@ -88,6 +91,7 @@ async function pesniFetchJson<T>(path: string, init?: RequestInit): Promise<{ da
     );
   } finally {
     clearTimeout(timer);
+    init?.signal?.removeEventListener('abort', cancel);
   }
 
   const rate = parseRateLimitHeaders(res.headers);
@@ -112,23 +116,31 @@ async function pesniFetchJson<T>(path: string, init?: RequestInit): Promise<{ da
 
 export async function pesniRuSearch(
   query: string,
-  opts?: { type?: 'all' | 'artists' | 'tracks'; limit?: number },
+  opts?: { type?: 'all' | 'artists' | 'tracks'; limit?: number; signal?: AbortSignal },
 ): Promise<PesniRuSearchResponse> {
   const q = query.trim();
   if (!q) return { artists: [], tracks: [] };
   const limit = Math.min(Math.max(opts?.limit ?? 10, 1), 50);
   const type = opts?.type ?? 'all';
   const params = new URLSearchParams({ q, type, limit: String(limit) });
-  const { data } = await pesniFetchJson<PesniRuSearchResponse>(`/search?${params}`);
+  const { data } = await pesniFetchJson<PesniRuSearchResponse>(`/search?${params}`, { signal: opts?.signal });
   return {
     artists: data.artists ?? [],
     tracks: data.tracks ?? [],
   };
 }
 
-export async function pesniRuGetTrack(slug: string): Promise<PesniRuTrackDetail> {
+export async function pesniRuGetTrack(slug: string, signal?: AbortSignal): Promise<PesniRuTrackDetail> {
   const s = slug.trim();
   if (!s) throw new PesniRuError('Не указан slug трека pesni.ru.');
-  const { data } = await pesniFetchJson<PesniRuTrackDetail>(`/tracks/${encodeURIComponent(s)}`);
+  const { data } = await pesniFetchJson<PesniRuTrackDetail>(`/tracks/${encodeURIComponent(s)}`, { signal });
   return data;
+}
+
+export async function pesniRuArtistTracks(slug: string, signal?: AbortSignal): Promise<PesniRuTrackSummary[]> {
+  const { data } = await pesniFetchJson<PesniRuArtist & {
+    tracks?: Omit<PesniRuTrackSummary, 'artist'>[];
+  }>('/artists/' + encodeURIComponent(slug), { signal });
+  const artist = { id: data.id, name: data.name, slug: data.slug };
+  return (data.tracks ?? []).map(track => ({ ...track, artist }));
 }

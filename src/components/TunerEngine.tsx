@@ -2,6 +2,7 @@
  * Hidden WebView that runs pitch detection using the Web Audio API.
  * Posts messages back to React Native with pitch data.
  */
+import { YIN_DETECTOR_JS, MELODY_PROFILE } from '../utils/yinDetector';
 import React, { forwardRef, useMemo } from 'react';
 import { StyleSheet } from 'react-native';
 import WebView, { WebViewMessageEvent } from 'react-native-webview';
@@ -51,19 +52,14 @@ const ENGINE_PROFILES = {
     ring: 3,
     jumpRatio: 1.28,
     jumpBlendNew: 0.72,
-    frameMs: 45,
+    frameMs: 24,
   },
   melody: {
     name: 'melody',
-    minHz: 70,
-    maxHz: 1200,
-    rmsGate: 0.005,
-    maxYin: 0.26,
+    ...MELODY_PROFILE,
     ring: 3,
     jumpRatio: 1.34,
     jumpBlendNew: 0.62,
-    frameMs: 32,
-    fftSize: 2048,
   },
 } as const;
 
@@ -271,67 +267,7 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
   var ENGINE = ${JSON.stringify({ ...ENGINE_PROFILES[mode], ...range })};
   var NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 
-  /** YIN CMNDF with octave-error guard: take the *smallest* lag whose CMNDF dips below a
-   *  threshold anchored to the global minimum, then a local-minimum refine + parabolic interp.
-   *  Global-min-only locked onto sub-harmonics (octave-down) → note flicker; first-dip-only
-   *  chased noise. This combines both: noise-robust AND octave-stable. */
-  function detectPitch(buf, sr) {
-    var minP = Math.floor(sr / ENGINE.maxHz);
-    var maxP = Math.floor(sr / ENGINE.minHz);
-    var len  = Math.min(buf.length, 4096);
-    if (minP < 2) minP = 2;
-    if (len < maxP + 16) return null;
-
-    var win = len - maxP;
-    var yin = new Float32Array(maxP);
-    yin[0] = 1;
-    var rs = 0;
-    for (var tau = 1; tau < maxP; tau++) {
-      var s = 0;
-      for (var i = 0; i < win; i++) {
-        var d = buf[i] - buf[i + tau];
-        s += d * d;
-      }
-      rs += s;
-      yin[tau] = s * tau / (rs || 1e-10);
-    }
-
-    var bestTau = minP;
-    var bestY = yin[minP];
-    for (var j = minP + 1; j < maxP; j++) {
-      if (yin[j] < bestY) { bestY = yin[j]; bestTau = j; }
-    }
-    if (bestY > ENGINE.maxYin) return null;
-
-    // Prefer the earliest (highest-freq) local minimum within tolerance of the deepest dip —
-    // this is the true fundamental, not its octave-down sub-harmonic.
-    var thresh = Math.min(ENGINE.maxYin, bestY + 0.08);
-    var chosen = bestTau;
-    for (var k = minP + 1; k < maxP - 1; k++) {
-      if (yin[k] < thresh && yin[k] <= yin[k - 1] && yin[k] <= yin[k + 1]) {
-        chosen = k;
-        break;
-      }
-    }
-
-    var bt = chosen;
-    if (chosen > 0 && chosen < maxP - 1) {
-      var s0 = yin[chosen - 1], s1 = yin[chosen], s2 = yin[chosen + 1];
-      var dv = s0 - 2 * s1 + s2;
-      if (Math.abs(dv) > 1e-10) bt = chosen + (s0 - s2) / (2 * dv);
-    }
-    var f = sr / bt;
-    // Humming often locks onto H2. If the octave-down lag is also a YIN dip, take it.
-    if (ENGINE.name === 'melody' && f > 520) {
-      var tauOct = Math.round(bt * 2);
-      if (tauOct < maxP && yin[tauOct] <= ENGINE.maxYin + 0.06) {
-        f = sr / tauOct;
-        chosen = tauOct;
-      }
-    }
-    if (f < ENGINE.minHz || f > ENGINE.maxHz) return null;
-    return { freq: f, yin: yin[chosen] };
-  }
+${YIN_DETECTOR_JS}
 
   var freqRing = [];
   var RING = ENGINE.ring;
@@ -372,7 +308,7 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
     }
   }
 
-  var ctx, analyser, buf, rafId, active = false;
+  var ctx, analyser, buf, rafId, stream, cancelled = false, active = false;
 
   function engineT() {
     return ctx ? Math.round(ctx.currentTime * 1000) : Date.now();
@@ -380,6 +316,7 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
 
   function loop() {
     if (!active) return;
+    var started = performance.now(), sampleTime = engineT();
     analyser.getFloatTimeDomainData(buf);
     var rms = 0;
     for (var i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
@@ -395,7 +332,7 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
         var n = freqToNote(fUse);
         post({
           type: 'pitch',
-          t: engineT(),
+          t: sampleTime,
           frequency: fUse,
           rawFrequency: fRaw,
           stableFrequency: fUse,
@@ -411,34 +348,40 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
       } else {
         freqRing.length = 0;
         lastStableF = null;
-        post({ type: 'signal', t: engineT(), signal: signal });
+        post({ type: 'signal', t: sampleTime, signal: signal });
       }
     } else {
       freqRing.length = 0;
       lastStableF = null;
-      post({ type: 'silent', t: engineT(), signal: 0 });
+      post({ type: 'silent', t: sampleTime, signal: 0 });
     }
-    rafId = setTimeout(loop, ENGINE.frameMs);
+    rafId = setTimeout(loop, Math.max(1, ENGINE.frameMs - (performance.now() - started)));
   }
 
   async function startTuner() {
     try {
-      var stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
-      ctx      = new (window.AudioContext || window.webkitAudioContext)();
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: false });
+      if (cancelled) { stream.getTracks().forEach(t => t.stop()); return; }
+      ctx      = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+      if (ctx.state === "suspended") await ctx.resume();
+      if (cancelled) return;
       analyser = ctx.createAnalyser();
-      analyser.fftSize = ENGINE.fftSize || 4096;
+      analyser.fftSize = ENGINE.fftSize || (ENGINE.minHz >= 55 ? 2048 : 4096);
       ctx.createMediaStreamSource(stream).connect(analyser);
       buf    = new Float32Array(analyser.fftSize);
       active = true;
       post({ type: 'ready' });
       loop();
     } catch(e) {
+      window.stopTuner();
       post({ type: 'error', message: e.message || String(e) });
     }
   }
 
   window.stopTuner = function() {
     active = false;
+    cancelled = true;
+    if (stream) stream.getTracks().forEach(t => t.stop());
     if (rafId) clearTimeout(rafId);
     if (ctx) ctx.close();
   };
@@ -447,13 +390,14 @@ const buildHTML = (mode: 'tuner' | 'melody', range: { minHz: number; maxHz: numb
     if (e.data === 'stop') window.stopTuner();
   });
 
+  window.addEventListener('pagehide', window.stopTuner);
   startTuner();
 })();
 </script>
 </body>
 </html>`;
 
-const TunerEngine = forwardRef<WebView, Props>(({ onMessage, mode = 'tuner', minHz, maxHz }, ref) => {
+const TunerEngine = forwardRef<WebView<object>, Props>(({ onMessage, mode = 'tuner', minHz, maxHz }, ref) => {
   const range = useMemo(() => {
     if (mode === 'monitor') return { minHz: 0, maxHz: 0 };
     const base = ENGINE_PROFILES[mode];
@@ -476,7 +420,7 @@ const TunerEngine = forwardRef<WebView, Props>(({ onMessage, mode = 'tuner', min
   };
 
   return (
-    <WebView
+    <WebView<object>
       ref={ref}
       source={{ html, baseUrl: 'https://localhost' }}
       style={styles.hidden}

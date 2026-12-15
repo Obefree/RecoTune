@@ -518,15 +518,17 @@ function dedupeSongEntries(songs: SongEntry[]): SongEntry[] {
 export async function listSongs(): Promise<SongEntry[]> {
   const database = await ensureDb();
   const catalog = listOfflineCatalogSongs();
+  const seedIds = [...BUILTIN_SEED_IDS];
+  const seedPlaceholders = seedIds.map(() => '?').join(',');
   const rows = await database.getAllAsync<CatalogListRow>(
     `SELECT id, title, artist, chords, key, bpm, difficulty, genre, source,
             created_at, updated_at,
             NULL AS lyrics,
-            CASE WHEN lyrics IS NOT NULL AND length(lyrics) > 80 THEN 1 ELSE 0 END AS has_tab
+            CASE WHEN lyrics IS NOT NULL THEN 1 ELSE 0 END AS has_tab
      FROM songs
-     WHERE source = 'user'
-        OR (id NOT LIKE 'pesni_ru_%' AND id NOT LIKE 'parsed_%')
+     WHERE source = 'user' OR id IN (${seedPlaceholders})
      ORDER BY artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC`,
+    ...seedIds,
   );
   const local = rows
     .filter(r => r.source === 'user' || BUILTIN_SEED_IDS.has(r.id))
@@ -540,7 +542,8 @@ export async function listSongs(): Promise<SongEntry[]> {
 export async function getSongById(id: string): Promise<SongEntry | null> {
   const database = await ensureDb();
   const row = await database.getFirstAsync<SongRow>('SELECT * FROM songs WHERE id = ?', id);
-  if (row?.source === 'user') {
+  // Older builds saved empty catalog previews as user songs on selection.
+  if (row?.source === 'user' && row.lyrics?.trim()) {
     return bundleBuiltinEntry(rowToEntry(row));
   }
   const fromCatalog = loadOfflineCatalogSong(id);

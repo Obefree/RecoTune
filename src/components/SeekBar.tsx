@@ -35,7 +35,7 @@ export default function SeekBar({
   color = '#7c4dff',
   stepSec = DEFAULT_STEP_SEC,
 }: Props) {
-  const hitRef = useRef<View>(null);
+  const hitRef = useRef<React.ComponentRef<typeof View>>(null);
   const widthRef = useRef(0);
   const leftRef = useRef(0);
   const grantPageXRef = useRef(0);

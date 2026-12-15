@@ -3,35 +3,19 @@ import { freqToMidi, frequencyToNote } from './noteUtils';
 const A4 = 440;
 const A4_MIDI = 69;
 
-/** RN UI refresh for needle / note / Hz (~12 Hz). */
-export const TUNER_DISPLAY_UI_MS = 80;
-
-/** Frames within ±NOTE_CONFIRM_CENTS of candidate center before note changes. */
-export const NOTE_CONFIRM_FRAMES = 4;
-/** Candidate must sit this close (¢) to its semitone center. */
-export const NOTE_CONFIRM_CENTS = 28;
-/** Minimum time on a candidate before switching note. */
-export const NOTE_MIN_HOLD_MS = 70;
-/** Raw must sit clearly toward the next semitone (¢ from locked center). */
-export const NOTE_SWITCH_OFFSET_CENTS = 33;
-/** Light EMA for Hz readout only — not used for note / needle. */
-export const HZ_DISPLAY_EMA = 0.25;
-/** A single-frame, non-octave pitch jump beyond this (¢) is treated as a transient glitch. */
-export const OUTLIER_CENTS_JUMP = 200;
-/**
- * Octave/harmonic errors (×2, ÷2, …) land within this many semitones of the tracked pitch
- * after shifting by whole octaves → fold them back instead of letting them poison the reading.
- * A real neighbour-note change is never an exact octave, so tracking is unaffected.
- */
-export const OCTAVE_FOLD_SEMITONES = 1.5;
+export const TUNER_DISPLAY_UI_MS = 32; // Piano screen
+export const NOTE_CONFIRM_FRAMES = 2;
+const NOTE_SWITCH_OFFSET_CENTS = 58;
+const SIGNAL_HOLD_MS = 110;
 
 /**
  * 1€ filter (Casiez, Roussel, Vogel 2012) parameters, tuned in the semitone domain.
  * Low `minCutoff` → rock-steady reading while a string is held; `beta` lets the
  * cutoff open up on a genuine pitch change so the needle still tracks fast.
  */
-export const EURO_MIN_CUTOFF = 0.6;
-export const EURO_BETA = 0.9;
+/** Guitar-like steady tones track in ~70 ms. Voice vibrato is centered separately. */
+export const EURO_MIN_CUTOFF = 2.4;
+export const EURO_BETA = 0.5;
 export const EURO_D_CUTOFF = 1.0;
 
 /**
@@ -113,9 +97,7 @@ export class TunerPitchDisplay {
   private hzDisplay: number | null = null;
   private candidateMidi: number | null = null;
   private candidateFrames = 0;
-  private candidateStartTs: number | null = null;
   private lastTs: number | null = null;
-  private lastRawMidi: number | null = null;
   private readonly euro = new OneEuroFilter();
 
   reset(): void {
@@ -125,10 +107,15 @@ export class TunerPitchDisplay {
     this.hzDisplay = null;
     this.candidateMidi = null;
     this.candidateFrames = 0;
-    this.candidateStartTs = null;
     this.lastTs = null;
-    this.lastRawMidi = null;
     this.euro.reset();
+  }
+
+  /** Keep a single dropout from making the needle disappear. */
+  hasSignal(ts: number): boolean {
+    if (this.lastTs != null && ts >= this.lastTs && ts - this.lastTs <= SIGNAL_HOLD_MS) return true;
+    if (this.lastTs != null) this.reset();
+    return false;
   }
 
   /**
@@ -136,54 +123,31 @@ export class TunerPitchDisplay {
    * @param yinConfidence CMNDF minimum (lower = better); undefined = trust frame
    */
   process(rawHz: number, ts = Date.now(), yinConfidence?: number): TunerDisplayFrame | null {
-    if (!Number.isFinite(rawHz) || rawHz < 28) return null;
-
-    // Confidence gate: ignore unreliable frames but keep showing the held reading.
-    if (yinConfidence != null && yinConfidence > CONFIDENCE_MAX_YIN) {
-      return this.lockedMidi == null ? null : this.snapshot();
+    const held = this.hasSignal(ts);
+    if (!Number.isFinite(rawHz) || rawHz < 28 ||
+        (yinConfidence != null && yinConfidence > CONFIDENCE_MAX_YIN)) {
+      return held ? this.snapshot() : null;
     }
-
-    const dtMs = this.lastTs == null ? 55 : Math.min(160, Math.max(16, ts - this.lastTs));
+    const dtSec = this.lastTs == null ? 0.024 : Math.max(0.008, (ts - this.lastTs) / 1000);
     this.lastTs = ts;
-    const dtSec = dtMs / 1000;
-
-    // Fold octave/harmonic errors (×2, ÷2, …) onto the tracked pitch. A sustained harmonic
-    // flip would otherwise slip past the single-frame outlier skip and jump the needle, chart
-    // and string target by an octave — the real cause of the "mush" and lower-string snaps.
-    const detectedMidi = freqToMidi(rawHz);
-    let rawMidi = detectedMidi;
-    if (this.smoothMidi != null) {
-      const k = Math.round((this.smoothMidi - rawMidi) / 12);
-      if (k !== 0 && Math.abs(rawMidi + 12 * k - this.smoothMidi) <= OCTAVE_FOLD_SEMITONES) {
-        rawMidi += 12 * k;
-      }
+    const midi = freqToMidi(rawHz);
+    const nearest = Math.round(midi);
+    if (this.lockedMidi == null) this.lockedMidi = nearest;
+    const delta = Math.abs(midi - this.lockedMidi);
+    if (delta * 100 >= NOTE_SWITCH_OFFSET_CENTS) {
+      this.candidateFrames = this.candidateMidi === nearest ? this.candidateFrames + 1 : 1;
+      this.candidateMidi = nearest;
+      // Suppress isolated jumps without permanently folding real octave changes.
+      const octave = (nearest - this.lockedMidi) % 12 === 0;
+      if (this.candidateFrames < (octave ? 5 : NOTE_CONFIRM_FRAMES)) return this.snapshot();
+      this.lockedMidi = nearest;
+      this.euro.reset();
     }
-
-    // Non-octave transient spike: skip a single frame (hold), don't poison the filter.
-    if (this.lastRawMidi != null && Math.abs((rawMidi - this.lastRawMidi) * 100) > OUTLIER_CENTS_JUMP) {
-      this.lastRawMidi = rawMidi;
-      return this.lockedMidi == null ? null : this.snapshot();
-    }
-    this.lastRawMidi = rawMidi;
-
-    const foldedHz = rawMidi === detectedMidi ? rawHz : A4 * 2 ** ((rawMidi - A4_MIDI) / 12);
-    const nearestMidi = Math.round(rawMidi);
-    this.smoothMidi = this.euro.filter(rawMidi, dtSec);
-
-    if (this.lockedMidi == null) {
-      this.lockedMidi = nearestMidi;
-    } else {
-      this.updateLockedNote(rawMidi, nearestMidi, ts);
-    }
-
-    const locked = this.lockedMidi;
-    this.displayCents = Math.max(-50, Math.min(50, (this.smoothMidi - locked) * 100));
-
-    this.hzDisplay =
-      this.hzDisplay == null
-        ? foldedHz
-        : HZ_DISPLAY_EMA * foldedHz + (1 - HZ_DISPLAY_EMA) * this.hzDisplay;
-
+    this.candidateMidi = null;
+    this.candidateFrames = 0;
+    this.smoothMidi = this.euro.filter(midi, dtSec);
+    this.displayCents = Math.max(-50, Math.min(50, (this.smoothMidi - this.lockedMidi) * 100));
+    this.hzDisplay = A4 * 2 ** ((this.smoothMidi - A4_MIDI) / 12);
     return this.snapshot();
   }
 
@@ -198,47 +162,7 @@ export class TunerPitchDisplay {
       displayCents: this.displayCents,
       frequency: Math.round(hz * 10) / 10,
       lockedMidi: locked,
-      chartDisplayMidi: this.smoothMidi ?? locked,
+      chartDisplayMidi: locked + this.displayCents / 100,
     };
-  }
-
-  private updateLockedNote(rawMidi: number, nearestMidi: number, ts: number): void {
-    const locked = this.lockedMidi!;
-    const offsetFromLocked = (rawMidi - locked) * 100;
-    const centsOnCandidate = (rawMidi - nearestMidi) * 100;
-
-    if (nearestMidi === locked) {
-      this.candidateMidi = null;
-      this.candidateFrames = 0;
-      this.candidateStartTs = null;
-      return;
-    }
-
-    const towardNeighbor =
-      Math.abs(offsetFromLocked) >= NOTE_SWITCH_OFFSET_CENTS &&
-      Math.sign(offsetFromLocked) === Math.sign(nearestMidi - locked);
-
-    if (!towardNeighbor || Math.abs(centsOnCandidate) > NOTE_CONFIRM_CENTS) {
-      this.candidateMidi = null;
-      this.candidateFrames = 0;
-      this.candidateStartTs = null;
-      return;
-    }
-
-    if (this.candidateMidi === nearestMidi) {
-      this.candidateFrames += 1;
-    } else {
-      this.candidateMidi = nearestMidi;
-      this.candidateFrames = 1;
-      this.candidateStartTs = ts;
-    }
-
-    const holdMs = this.candidateStartTs == null ? 0 : ts - this.candidateStartTs;
-    if (this.candidateFrames >= NOTE_CONFIRM_FRAMES && holdMs >= NOTE_MIN_HOLD_MS) {
-      this.lockedMidi = nearestMidi;
-      this.candidateMidi = null;
-      this.candidateFrames = 0;
-      this.candidateStartTs = null;
-    }
   }
 }

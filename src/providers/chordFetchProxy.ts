@@ -35,12 +35,11 @@ export type ChordFetchStage = 'connect' | 'search' | 'verify' | 'cache';
 
 export type ChordFetchProgress = (stage: ChordFetchStage, detail?: string) => void;
 
-/** Empty = UI shows spinner only. */
 export const CHORD_FETCH_STAGE_LABEL: Record<ChordFetchStage, string> = {
-  connect: '',
-  search: '',
-  verify: '',
-  cache: '',
+  connect: 'Подключаемся…',
+  search: 'Ищем песню…',
+  verify: 'Проверяем текст и аккорды…',
+  cache: 'Сохраняем аккорды…',
 };
 
 export const CHORD_FETCH_TIMEOUT_MS = 15_000;
@@ -322,7 +321,7 @@ export async function fetchOnDemandChordSheet(
   title: string,
   attribution: () => ProviderAttribution,
   onProgress?: ChordFetchProgress,
-  options?: { quiet?: boolean },
+  options?: { quiet?: boolean; timeoutMs?: number },
 ): Promise<SongDetail> {
   await ensureAutoChordProxySettings();
   const settings = await getProviderSettings();
@@ -342,13 +341,14 @@ export async function fetchOnDemandChordSheet(
     }
   }
 
-  const variants = artistTitleFetchVariants(artist, title);
+  const variants = options?.timeoutMs ? [{ artist, title }] : artistTitleFetchVariants(artist, title);
 
   const tryVariant = async (v: { artist: string; title: string }) => {
     onProgress?.('connect');
     onProgress?.('search', `${v.artist} — ${v.title}`);
     const raw = await postChordFetchProxy(provider, v.artist, v.title, proxyUrl, {
       quiet: options?.quiet,
+      timeoutMs: options?.timeoutMs,
     });
     onProgress?.('verify');
     const payload = proxyResponseToPayload(raw, v.artist, v.title, provider);

@@ -1,5 +1,4 @@
-import Constants, { ExecutionEnvironment } from 'expo-constants';
-import { Platform } from 'react-native';
+import { NativeModules, Platform } from 'react-native';
 
 /** queue = next/prev track; list = next/prev item; single = ±10 s skip only */
 export type MediaRemoteControlMode = 'queue' | 'list' | 'single';
@@ -34,6 +33,7 @@ let musicControlLoadAttempted = false;
 let musicControlAvailable = false;
 
 let initialized = false;
+let lastPublished: MediaNowPlaying | null = null;
 let activeOwner: string | null = null;
 let activeMode: MediaRemoteControlMode = 'single';
 let handlers: MediaRemoteHandlers = {};
@@ -64,7 +64,9 @@ function ensureMusicControl(): boolean {
   if (musicControlLoadAttempted) return musicControlAvailable;
   musicControlLoadAttempted = true;
 
-  if (Constants.executionEnvironment === ExecutionEnvironment.StoreClient) {
+  // The package reads STATE_PLAYING at import time. If the native module is
+  // missing (Expo Go), that throw is fatal even inside try/catch, so never require it.
+  if (!NativeModules.MusicControlManager) {
     return false;
   }
 
@@ -172,6 +174,7 @@ export function registerMediaRemote(
   try {
     ensureInitialized();
     if (!musicControlAvailable) return;
+    lastPublished = null;
     activeOwner = ownerId;
     activeMode = mode;
     handlers = nextHandlers;
@@ -192,7 +195,8 @@ export function unregisterMediaRemote(ownerId: string): void {
   });
 }
 
-export function publishNowPlaying(info: MediaNowPlaying): void {
+export function publishNowPlaying(ownerId: string, info: MediaNowPlaying): void {
+  if (ownerId !== activeOwner) return;
   if (!activeOwner || !ensureMusicControl() || !MusicControl || !musicControlAvailable) return;
   try {
     ensureInitialized();
@@ -201,15 +205,23 @@ export function publishNowPlaying(info: MediaNowPlaying): void {
     const elapsed = Math.max(0, Math.min(info.durationSec || 0, info.elapsedSec || 0));
     const duration = Math.max(0, info.durationSec || 0);
 
+    // Android posts a notification for every native control or metadata call.
+    // The system advances its own clock between position updates.
+    const changed = !lastPublished || lastPublished.title !== info.title ||
+      lastPublished.artist !== info.artist || lastPublished.durationSec !== duration;
+    if (!changed && lastPublished && lastPublished.isPlaying === info.isPlaying &&
+        elapsed >= lastPublished.elapsedSec && elapsed - lastPublished.elapsedSec < 1) return;
     runNative(() => {
-      MusicControl!.setNowPlaying({
-        title: info.title,
-        artist: info.artist ?? 'RecoTune',
-        album: 'RecoTune',
-        duration,
-        elapsedTime: elapsed,
-      });
-      applyControlButtons(activeMode);
+      if (changed) {
+        MusicControl!.setNowPlaying({
+          title: info.title,
+          artist: info.artist ?? 'RecoTune',
+          album: 'RecoTune',
+          duration,
+          elapsedTime: elapsed,
+        });
+      }
+      lastPublished = { ...info, durationSec: duration, elapsedSec: elapsed };
       MusicControl!.updatePlayback({
         state: info.isPlaying ? MusicControl!.STATE_PLAYING : MusicControl!.STATE_PAUSED,
         elapsedTime: elapsed,

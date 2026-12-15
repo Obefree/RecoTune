@@ -3,7 +3,6 @@ import { fetchAmdmChordSheet } from './amdmProvider';
 import {
   ChordFetchError,
   fetchOnDemandChordSheet,
-  isChordFetchProxyReachable,
   type ChordFetchStage,
 } from './chordFetchProxy';
 import { getEffectiveChordFetchUrl } from './chordFetchUrl';
@@ -11,7 +10,6 @@ import { PesniRuError } from './pesniRuApi';
 import {
   fetchPesniRuChordSheet,
   pesniRuErrorMessage,
-  type PesniFetchProgress,
   type PesniFetchStage,
 } from './pesniRuProvider';
 import { getProviderSettings, type ProviderSettings } from './providerSettings';
@@ -89,7 +87,6 @@ function canTrySource(
   settings: ProviderSettings,
   source: OnDemandChordProviderId,
   proxyUrl: string,
-  proxyReachable: boolean,
 ): boolean {
   if (source === 'pesni_ru') {
     if (settings.onDemandChordSource === 'pesni_ru') return true;
@@ -98,21 +95,20 @@ function canTrySource(
   }
   if (source === 'ultimate_guitar') {
     if (settings.enabled.ultimate_guitar === false) return false;
-    return !!proxyUrl && proxyReachable;
+    return !!proxyUrl;
   }
   if (source === 'github') {
     if (settings.enabled.github === false) return false;
-    return !!proxyUrl && proxyReachable;
+    return !!proxyUrl;
   }
   if (settings.enabled.amdm === false) return false;
-  return !!proxyUrl && proxyReachable;
+  return !!proxyUrl;
 }
 
 function skipReasonFor(
   settings: ProviderSettings,
   source: OnDemandChordProviderId,
   proxyUrl: string,
-  proxyReachable: boolean,
 ): string {
   if (source === 'pesni_ru') {
     if (settings.onDemandChordSource === 'pesni_ru') return 'недоступен';
@@ -126,9 +122,6 @@ function skipReasonFor(
   if (source === 'amdm' && settings.enabled.amdm === false) return 'отключено';
   if ((source === 'amdm' || source === 'ultimate_guitar' || source === 'github') && !proxyUrl) {
     return 'нет прокси';
-  }
-  if ((source === 'amdm' || source === 'ultimate_guitar' || source === 'github') && !proxyReachable) {
-    return 'прокси недоступен';
   }
   return 'недоступен';
 }
@@ -150,6 +143,8 @@ export async function fetchOnDemandChordSheetAuto(
   title: string,
   options?: {
     slugHint?: string;
+    preferred?: 'amdm' | 'ultimate_guitar';
+    current?: () => boolean;
     onProgress?: (progress: OnDemandAutoProgress) => void;
   },
 ): Promise<OnDemandAutoFetchResult> {
@@ -159,22 +154,38 @@ export async function fetchOnDemandChordSheetAuto(
     userExplicit: settings.chordFetchProxyUserSet === true,
   });
 
-  const proxyReachable = proxyUrl ? await isChordFetchProxyReachable(proxyUrl) : false;
-
+  const checkActive = () => {
+    if (options?.current && !options.current()) throw new Error('Song selection cancelled');
+  };
+  checkActive();
+  // A health probe delays every selection, even a cache hit.
   const chain = resolveChainOrder(settings);
+  const preferred = options?.slugHint ? 'pesni_ru' : options?.preferred;
+  if (preferred && chain.includes(preferred)) {
+    chain.splice(chain.indexOf(preferred), 1);
+    chain.unshift(preferred);
+  }
+  const deadline = Date.now() + 14000;
   const attempts: OnDemandChainAttempt[] = [];
 
   for (const source of chain) {
-    if (!canTrySource(settings, source, proxyUrl, proxyReachable)) {
+    checkActive();
+    if (!canTrySource(settings, source, proxyUrl)) {
       attempts.push({
         source,
         error: '',
         skipped: true,
-        skipReason: skipReasonFor(settings, source, proxyUrl, proxyReachable),
+        skipReason: skipReasonFor(settings, source, proxyUrl),
       });
       continue;
     }
 
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const timeoutMs = Math.min(remaining, chain.length === 1 ? 12000 : 4500);
+    const proxyOptions = { quiet: true, timeoutMs };
+    const controller = source === 'pesni_ru' ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
     try {
       const detail =
         source === 'pesni_ru'
@@ -183,11 +194,12 @@ export async function fetchOnDemandChordSheetAuto(
               title,
               (stage: PesniFetchStage) => options?.onProgress?.({ source: 'pesni_ru', stage }),
               options?.slugHint,
+              controller?.signal,
             )
           : source === 'ultimate_guitar'
             ? await fetchUltimateGuitarChordSheet(artist, title, (stage: ChordFetchStage) => {
                 options?.onProgress?.({ source: 'ultimate_guitar', stage });
-              }, { quiet: true })
+              }, proxyOptions)
             : source === 'github'
               ? await fetchOnDemandChordSheet(
                   'github',
@@ -197,15 +209,17 @@ export async function fetchOnDemandChordSheetAuto(
                   (stage: ChordFetchStage) => {
                     options?.onProgress?.({ source: 'github', stage });
                   },
-                  { quiet: true },
+                  proxyOptions,
                 )
             : await fetchAmdmChordSheet(artist, title, (stage: ChordFetchStage) => {
                 options?.onProgress?.({ source: 'amdm', stage });
-              }, { quiet: true });
+              }, proxyOptions);
 
       return { detail, provider: source, attempts };
     } catch (e) {
       attempts.push({ source, error: shortOnDemandError(e, source) });
+    } finally {
+      if (timer != null) clearTimeout(timer);
     }
   }
 
